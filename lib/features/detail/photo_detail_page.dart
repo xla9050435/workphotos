@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -6,9 +7,11 @@ import 'package:go_router/go_router.dart';
 import 'package:photo_manager/photo_manager.dart' as pm;
 import 'package:photo_view/photo_view.dart';
 
+import 'package:work_photos/core/utils/asset_time.dart';
 import 'package:work_photos/data/models/photo.dart';
 import 'package:work_photos/features/classify/assign_category_sheet.dart';
 import 'package:work_photos/features/detail/video_pane.dart';
+import 'package:work_photos/features/library/delete_flow.dart';
 import 'package:work_photos/features/share/share_panel.dart';
 import 'package:work_photos/providers/photo_provider.dart';
 import 'package:work_photos/widgets/status_badge.dart';
@@ -20,7 +23,10 @@ import 'package:work_photos/widgets/thumbnail.dart';
 /// 支持：
 /// - **左右滑动切换**：通过 [photoIds] + [initialIndex] 以 [PageView] 在
 ///   同一筛选上下文的照片间横向浏览（默认单张模式退化为长度为 1 的列表）。
-/// - **下滑全屏**：在全屏态隐藏 AppBar 与元信息栏，仅显示图片；点按或下滑退出。
+/// - **轻点全屏**：轻点图片进入/退出全屏；全屏态隐藏 AppBar 与元信息栏，
+///   仅显示图片，右上角另有「退出全屏」按钮。
+/// - **元信息独立滚动**：图片区固定占上半屏，元信息在下方自己的滚动区里
+///   上下滑动查看（不再挤压图片、也不再跟手平移图片）。
 /// 顶部展示当前序号「i / n」。
 class PhotoDetailPage extends ConsumerStatefulWidget {
   final int photoId;
@@ -47,7 +53,12 @@ class _PhotoDetailPageState extends ConsumerState<PhotoDetailPage> {
   @override
   void initState() {
     super.initState();
-    _ids = widget.photoIds ?? <int>[widget.photoId];
+    // 外部可能传入空列表（深链/异常 extra）；空列表会让下面的 clamp
+    // 出现 lowerLimit > upperLimit 而抛 ArgumentError，故退化为单张模式。
+    final List<int>? incoming = widget.photoIds;
+    _ids = (incoming == null || incoming.isEmpty)
+        ? <int>[widget.photoId]
+        : incoming;
     _currentIndex = widget.initialIndex ??
         (_ids.contains(widget.photoId)
             ? _ids.indexOf(widget.photoId)
@@ -66,14 +77,20 @@ class _PhotoDetailPageState extends ConsumerState<PhotoDetailPage> {
 
   @override
   Widget build(BuildContext context) {
-    final AsyncValue<Photo?> currentAsync =
-        ref.watch(photoDetailProvider(_ids[_currentIndex]));
-
     return PopScope(
-      // 详情页始终经 context.push 进入，是可出栈的，返回应回到上一层级（相册列表）。
-      canPop: true,
+      // 全屏态下返回 = **退出全屏**，而不是直接退回相册列表。
+      //
+      // 主流相册（Google 相册 / iOS 相册）都是这个层级：全屏查看是一层
+      // "放大"，返回先收起它。原来的 `canPop: true` 会一路退回列表，用户
+      // 丢失当前浏览位置，还得重新滚回来找那张照片。
+      canPop: !_fullscreen,
       onPopInvokedWithResult: (bool didPop, Object? result) {
-        if (!didPop) context.pop();
+        if (didPop) return; // 已经 pop 了（非全屏态）：无需干预
+        if (_fullscreen) {
+          setState(() => _fullscreen = false); // 消费本次返回：退出全屏
+        } else {
+          context.pop();
+        }
       },
       child: Scaffold(
         appBar: _fullscreen
@@ -86,35 +103,33 @@ class _PhotoDetailPageState extends ConsumerState<PhotoDetailPage> {
                   onPressed: () => context.pop(),
                 ),
                 title: Text('${_currentIndex + 1} / ${_ids.length}'),
+                // —— 顶部只留「返回 / 序号 / 全屏」（对齐 Google 相册）——
+                //
+                // 分享、归入分类、标为已用、删除全部下沉到底部 [_ActionBar]：
+                // 单张查看时用户的拇指在屏幕下半部，破坏性操作（删除）尤其
+                // 不该待在容易被误触的右上角。顶部因此只剩纯导航/视图控制。
+                //
+                // 注意 host 已不再 watch photoDetailProvider：AppBar 不再需要
+                // 照片数据（原删除/分享按钮才需要），照片内容由 [_PhotoPage]
+                // 各自 watch。多 watch 一份只会让 AppBar 跟着无谓重建。
                 actions: <Widget>[
-                IconButton(
-                  icon: const Icon(Icons.fullscreen),
-                  tooltip: '全屏',
-                  onPressed: _toggleFullscreen,
-                ),
-                currentAsync.maybeWhen(
-                  data: (Photo? p) => p == null
-                      ? const SizedBox.shrink()
-                      : IconButton(
-                          icon: const Icon(Icons.share),
-                          tooltip: '分享',
-                          onPressed: () =>
-                              SharePanel.show(context, <Photo>[p]),
-                        ),
-                  orElse: () => const SizedBox.shrink(),
-                ),
-              ],
-            ),
-      body: PageView.builder(
-        controller: _pageController,
-        itemCount: _ids.length,
-        onPageChanged: (int i) => setState(() => _currentIndex = i),
-        itemBuilder: (BuildContext ctx, int i) => _PhotoPage(
-          photoId: _ids[i],
-          fullscreen: _fullscreen,
-          onToggleFullscreen: _toggleFullscreen,
+                  IconButton(
+                    icon: const Icon(Icons.fullscreen),
+                    tooltip: '全屏',
+                    onPressed: _toggleFullscreen,
+                  ),
+                ],
+              ),
+        body: PageView.builder(
+          controller: _pageController,
+          itemCount: _ids.length,
+          onPageChanged: (int i) => setState(() => _currentIndex = i),
+          itemBuilder: (BuildContext ctx, int i) => _PhotoPage(
+            photoId: _ids[i],
+            fullscreen: _fullscreen,
+            onToggleFullscreen: _toggleFullscreen,
+          ),
         ),
-      ),
       ),
     );
   }
@@ -137,9 +152,10 @@ class _PhotoPage extends ConsumerStatefulWidget {
 }
 
 class _PhotoPageState extends ConsumerState<_PhotoPage> {
-  /// PhotoView 缩放状态控制器（外置以保证全屏切换时缩放状态不丢），
-  /// 同时供全屏手势层区分「看大图的缩放/平移」与「下滑/上滑手势」，
-  /// 避免放大态下拖图误触全屏切换。
+  /// PhotoView 缩放状态控制器（外置以保证全屏切换时缩放状态不丢）。
+  ///
+  /// 另一处用途：轻点切全屏前判断「当前是否已放大」——放大态下的轻点是
+  /// 继续看细节，不该被当成"切换视图"的指令。
   final PhotoViewScaleStateController _scaleStateController =
       PhotoViewScaleStateController();
 
@@ -172,7 +188,7 @@ class _PhotoPageState extends ConsumerState<_PhotoPage> {
 }
 
 /// 详情页主体：大图 + 元数据栏。
-class _Body extends ConsumerWidget {
+class _Body extends ConsumerStatefulWidget {
   final Photo photo;
   final bool fullscreen;
   final VoidCallback onToggleFullscreen;
@@ -186,112 +202,351 @@ class _Body extends ConsumerWidget {
   });
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_Body> createState() => _BodyState();
+}
+
+class _BodyState extends ConsumerState<_Body> {
+  /// 原图解析结果只算一次。
+  ///
+  /// 若写成 `FutureBuilder(future: photo.resolveFile())`，每次 rebuild
+  /// （例如点「标为已用」触发 invalidate）都会重新发起一次文件解析，
+  /// 界面还会闪回一次转圈。
+  late Future<File?> _fileFuture;
+
+  /// 分类归属的版本号：底部操作栏「归入分类」写库成功后 +1，
+  /// [_MetaBar] 里的分类区块据此重新拉取自己的分类列表。
+  ///
+  /// 为什么不用 `ref.invalidate(photoDetailProvider)`：那个 provider 只管照片
+  /// 本身（已用状态、备注等），分类区块是 [_CategoryBar] 自己用 Future 拉的
+  /// 一份独立数据，invalidate 照片 provider 并不会让它重查——表现为「归入
+  /// 分类后，底部弹层里已经打勾了，页面上那排分类标签还是旧的」。
+  int _categoriesRevision = 0;
+
+  void _bumpCategoriesRevision() {
+    if (!mounted) return;
+    setState(() => _categoriesRevision++);
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _fileFuture = widget.photo.resolveFile();
+  }
+
+  @override
+  void didUpdateWidget(_Body oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.photo.id != widget.photo.id ||
+        oldWidget.photo.mediaRef != widget.photo.mediaRef) {
+      _fileFuture = widget.photo.resolveFile();
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final ColorScheme scheme = Theme.of(context).colorScheme;
-    return Column(
-      children: <Widget>[
-        Expanded(
-          child: Stack(
-            children: <Widget>[
-              // 视频：不经 PhotoView，直接进播放面板。
-              //
-              // 两个要点：
-              // 1) 视频分支必须放在 FutureBuilder **外层**——VideoPane 内部
-              //    自己会 resolveFile，套在 FutureBuilder 里会让每次 rebuild
-              //    都多发起一次文件解析（IO 往返）；
-              // 2) 视频不走 PhotoView，因此 scaleStateController 的
-              //    scaleState 恒为 initial（或 null），_SwipeLayer 的
-              //    「放大态不触发全屏手势」判定不会被误命中，手势照常生效。
-              if (photo.isVideo)
-                _SwipeLayer(
-                  fullscreen: fullscreen,
-                  onToggleFullscreen: onToggleFullscreen,
-                  scaleStateController: scaleStateController,
-                  // 视频：全屏下的轻点交给 VideoPane（切播放/暂停），
-                  // 不再退出全屏；退出全屏仍可上滑。
-                  tapExitsFullscreen: false,
-                  child: VideoPane(photo: photo),
-                )
-              else
-                FutureBuilder<File?>(
-                  future: photo.resolveFile(),
-                  builder: (BuildContext ctx, AsyncSnapshot<File?> snap) {
-                    if (snap.connectionState != ConnectionState.done) {
-                      return const Center(child: CircularProgressIndicator());
-                    }
-                    final File? file = snap.data;
-                    final Widget img = file == null
-                        // 失效引用降级：展示缩略图占位。
-                        ? Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: <Widget>[
-                                // 注意：photo 是运行时传入的值，不是编译期常量，故不能用 const。
-                                PhotoThumbnail(photo: photo, size: 400),
-                                const SizedBox(height: 8),
-                                Text('源文件缺失，已降级显示缩略图占位',
-                                    style: TextStyle(color: scheme.onSurfaceVariant)),
-                              ],
+    return LayoutBuilder(
+      builder: (BuildContext ctx, BoxConstraints c) {
+        // 图片区高度：**固定占位**，绝不让元信息把它挤小（对齐 Google 相册：
+        // 图片占大头、信息在下方独立滚动）。改之前元信息是不滚动的 Column
+        // 子项，内容一多就把 Expanded 里的图片压成一条——用户反馈的
+        // 「照片不是很大」正是这个原因。
+        // - 全屏：占满 body；
+        // - 非全屏：固定 56%，同时保证下方至少留 200 给元信息（它自己可滚）。
+        //   clamp 的 lower 必须 ≤ upper，否则直接抛 ArgumentError；upper 用
+        //   max(120, …) 兜底，横屏/分屏这种极矮机身也不会崩。
+        final double imgH = widget.fullscreen
+            ? c.maxHeight
+            : (c.maxHeight * 0.56)
+                .clamp(120.0, math.max(120.0, c.maxHeight - 200.0));
+        return Column(
+          children: <Widget>[
+            SizedBox(
+              height: imgH,
+              // 图片区整块黑底 + ClipRect：
+              // 1) 与下方浅色元信息区形成硬分界，不再「照片和字融为一体」；
+              // 2) 不做圆角——和全屏态保持一致，整块黑更干净。
+              child: ColoredBox(
+                color: Colors.black,
+                child: ClipRect(
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: <Widget>[
+                      // 视频：不经 PhotoView，直接进播放面板。
+                      //
+                      // 视频分支刻意放在 FutureBuilder **外层**——VideoPane
+                      // 内部自己会 resolveFile，套在 FutureBuilder 里会让每次
+                      // rebuild 都多发起一次文件解析（IO 往返）。
+                      // 视频不参与「轻点切全屏」：轻点继续由播放器自己处理
+                      // （切播放/暂停），否则点画面想暂停会变成退出全屏。
+                      if (widget.photo.isVideo)
+                        VideoPane(photo: widget.photo)
+                      else
+                        _buildImage(scheme),
+                      // 全屏态退出按钮：body 已无 AppBar，用 SafeArea 避开状态栏。
+                      if (widget.fullscreen)
+                        Positioned(
+                          top: 0,
+                          right: 0,
+                          child: SafeArea(
+                            bottom: false,
+                            child: IconButton(
+                              icon: Icon(Icons.fullscreen_exit,
+                                  color: scheme.onSurface),
+                              style: IconButton.styleFrom(
+                                backgroundColor:
+                                    scheme.surface.withValues(alpha: 0.6),
+                              ),
+                              tooltip: '退出全屏',
+                              onPressed: widget.onToggleFullscreen,
                             ),
-                          )
-                        : PhotoView(
-                            imageProvider: FileImage(file),
-                            scaleStateController: scaleStateController,
-                          );
-                    // 全屏手势层：下拉跟手进全屏、上滑退出、全屏态轻点退出。
-                    // 必须用 Listener（原始指针）而非 GestureDetector：
-                    // PhotoView 的缩放/平移手势识别器会在手势竞技场中胜出并
-                    // 消费垂直拖动，导致外层 onVerticalDrag* 几乎无法触发；
-                    // Listener 不参与手势竞技，指针事件必然送达。
-                    return _SwipeLayer(
-                      fullscreen: fullscreen,
-                      onToggleFullscreen: onToggleFullscreen,
-                      scaleStateController: scaleStateController,
-                      child: img,
-                    );
-                  },
-                ),
-              if (fullscreen)
-                Positioned(
-                  top: 8,
-                  right: 8,
-                  child: IconButton(
-                    icon: Icon(Icons.fullscreen_exit, color: scheme.onSurface),
-                    style: IconButton.styleFrom(
-                      backgroundColor: scheme.surface.withValues(alpha: 0.6),
-                    ),
-                    tooltip: '退出全屏',
-                    onPressed: onToggleFullscreen,
+                          ),
+                        ),
+                    ],
                   ),
                 ),
-            ],
+              ),
+            ),
+            if (!widget.fullscreen)
+              // 图片与信息之间的分隔线（图片区已是纯黑，这条线是第二重分界）。
+              Divider(height: 1, thickness: 1, color: scheme.outlineVariant),
+            if (!widget.fullscreen)
+              // 元信息：**独立滚动**。用 Expanded 只吃「图片区与操作栏之间」
+              // 剩下的空间，绝不反向挤压图片。
+              Expanded(
+                child: ColoredBox(
+                  color: scheme.surface,
+                  child: SingleChildScrollView(
+                    child: _MetaBar(
+                      photo: widget.photo,
+                      categoriesRevision: _categoriesRevision,
+                    ),
+                  ),
+                ),
+              ),
+            // 底部操作栏（分享 / 归入分类 / 标为已用 / 删除）。
+            // 顺序：元信息在上、操作在下——与 Google 相册一致（先看清这张
+            // 照片的信息，再做动作）。全屏态不显示，与元信息同一套规则。
+            if (!widget.fullscreen)
+              _ActionBar(
+                photo: widget.photo,
+                onAssignDone: _bumpCategoriesRevision,
+              ),
+          ],
+        );
+      },
+    );
+  }
+
+  /// 图片区内容：解析原图 → PhotoView（自带双指缩放/双击缩放/平移）。
+  Widget _buildImage(ColorScheme scheme) {
+    return FutureBuilder<File?>(
+      future: _fileFuture,
+      builder: (BuildContext ctx, AsyncSnapshot<File?> snap) {
+        if (snap.connectionState != ConnectionState.done) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        final File? file = snap.data;
+        if (file == null) {
+          // 失效引用降级：展示缩略图占位。
+          return Center(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                // 注意：widget.photo 是运行时传入的值，不是编译期常量，故不能用 const。
+                PhotoThumbnail(photo: widget.photo, size: 400),
+                const SizedBox(height: 8),
+                Text('源文件缺失，已降级显示缩略图占位',
+                    style: TextStyle(color: scheme.onSurfaceVariant)),
+              ],
+            ),
+          );
+        }
+        // 用 PhotoViewGestureDetectorScope(axis: horizontal) 包裹：
+        // 这样当图片完全适配屏幕（未放大）时，PhotoView 的水平手势
+        // 会让给外层 PageView 做左右滑动切换；只有放大后才独占手势。
+        // 双指捏合（>1 pointer）始终由 PhotoView 认领，不会误触 PageView。
+        return PhotoViewGestureDetectorScope(
+          axis: Axis.horizontal,
+          child: PhotoView(
+            imageProvider: FileImage(file),
+            scaleStateController: widget.scaleStateController,
+            backgroundDecoration: const BoxDecoration(color: Colors.black),
+            // 初始与最小缩放都用 contained：进页面必须**完整看到整张图**，
+            // 不裁切；也不能缩到比「适配屏幕」更小（否则会露出大片黑边）。
+            minScale: PhotoViewComputedScale.contained,
+            initialScale: PhotoViewComputedScale.contained,
+            // 轻点 = 进/退全屏。
+            //
+            // 用 PhotoView 自带的 onTapUp，而不是在外面套 GestureDetector：
+            // PhotoView 的缩放/平移识别器会在手势竞技场里胜出，外层 tap 常常
+            // 收不到事件；这里的回调本来就挂在它自己的手势识别器上，天然共存。
+            // 放大态（用户已缩放到细节）轻点不切全屏，避免看细节时误退出。
+            onTapUp: (BuildContext ctx, TapUpDetails details,
+                PhotoViewControllerValue value) {
+              final PhotoViewScaleState state =
+                  widget.scaleStateController.scaleState;
+              if (state != PhotoViewScaleState.initial) return;
+              widget.onToggleFullscreen();
+            },
           ),
-        ),
-        // 元数据栏显隐动画：进入全屏时收起（尺寸过渡），退出时展开。
-        AnimatedSize(
-          duration: MediaQuery.of(context).disableAnimations
-              ? Duration.zero
-              : const Duration(milliseconds: 250),
-          curve: Curves.easeInOut,
-          child: fullscreen
-              ? const SizedBox(width: double.infinity)
-              : _MetaBar(photo: photo),
-        ),
-      ],
+        );
+      },
     );
   }
 }
 
-/// 元数据栏：已用状态角标 + id/来源相册 + 状态切换按钮 + 备注区块。
-class _MetaBar extends ConsumerWidget {
+/// 详情页底部操作栏（对齐 Google 相册：操作放在拇指可及的底部）。
+///
+/// 为什么不在 AppBar：单张查看时用户的拇指在屏幕下半部，把「删除」这类
+/// 破坏性操作放在右上角容易被误触，也不符合 Android/Material 的拇指区原则。
+/// 顶部因此只留「返回 / 序号 / 全屏」，全部内容操作收敛到这里。
+class _ActionBar extends ConsumerWidget {
   final Photo photo;
 
-  const _MetaBar({required this.photo});
+  /// 分类归属写库成功后回调：让上方的分类标签区块重新加载。
+  final VoidCallback? onAssignDone;
+
+  const _ActionBar({required this.photo, this.onAssignDone});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return Container(
+      decoration: BoxDecoration(
+        // 与内容区分隔的细分隔线（outlineVariant 是 M3 的「低对比度分隔」）。
+        border: Border(top: BorderSide(color: scheme.outlineVariant)),
+      ),
+      // 底部安全区：详情页 body 没有 bottomNavigationBar，若不垫开，
+      // 图标下的小字会被系统手势条/导航栏压住。
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+            children: <Widget>[
+              _item(
+                context,
+                Icons.share_outlined,
+                '分享',
+                () => SharePanel.show(context, <Photo>[photo]),
+              ),
+              _item(
+                context,
+                Icons.folder_outlined,
+                '归入分类',
+                () async {
+                  final int? id = photo.id;
+                  if (id == null) return;
+                  final bool changed =
+                      await AssignCategorySheet.show(context, <int>[id]);
+                  // 只有真的写入过才刷新，避免每次关掉面板都白跑一次查询。
+                  if (changed) onAssignDone?.call();
+                },
+              ),
+              _item(
+                context,
+                photo.isUsed ? Icons.check_circle : Icons.check_circle_outline,
+                // 文案与多选操作栏保持一致（那边是「标为未用」），
+                // 同一动作不要在不同页面叫两个名字。
+                photo.isUsed ? '标为未用' : '标为已用',
+                () async {
+                  if (photo.id == null) return;
+                  await ref
+                      .read(photoRepositoryProvider)
+                      .markUsed(photo.id!, !photo.isUsed);
+                  // 跨 async gap 后用 context/ref 前必须确认仍挂载：
+                  // 用户可能在写库期间就返回了列表。
+                  if (context.mounted) {
+                    ref.invalidate(photoDetailProvider(photo.id!));
+                  }
+                },
+              ),
+              _item(
+                context,
+                Icons.delete_outline,
+                '删除',
+                () async {
+                  // 与多选删除共用同一套确认对话框与提示文案。
+                  final bool deleted = await confirmAndDeletePhotos(
+                    context,
+                    ref,
+                    <Photo>[photo],
+                    clearSelection: false,
+                  );
+                  if (deleted && context.mounted) context.pop();
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 单个操作：图标在上、小字在下，整块（含文字）可点。
+  ///
+  /// 触控目标：IconButton 自带 48x48 最小命中区（M3 要求），文字本身不进
+  /// 命中区，因此外层再套一层 [InkWell] 把「图标 + 文字」整块变成热点——
+  /// 点文字也能触发，且有统一的水波纹反馈。
+  ///
+  /// 两层都挂 [onTap] 不会重复触发：InkWell 与 IconButton 的 tap 识别器在
+  /// 同一根指针的手势竞技场里，内层（IconButton）先加入竞技场并在抬起时
+  /// 胜出，外层 InkWell 的 onTap 不再执行；点在文字/留白处时则由外层接管。
+  Widget _item(
+    BuildContext context,
+    IconData icon,
+    String label,
+    VoidCallback onTap,
+  ) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(12),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            IconButton(
+              icon: Icon(icon),
+              iconSize: 24,
+              tooltip: label,
+              color: scheme.onSurfaceVariant,
+              onPressed: onTap,
+            ),
+            // 小字：11sp 保证 4 个操作在窄屏上也能一行排开。
+            Text(
+              label,
+              style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// 元数据栏：已用状态角标 + id/来源相册 + 分类 + 拍摄信息 + 备注区块。
+///
+/// 只承载**信息展示**（与编辑入口：分类编辑、备注），不做批量/内容操作——
+/// 那些统一在底部 [_ActionBar]。
+class _MetaBar extends ConsumerWidget {
+  final Photo photo;
+
+  /// 分类归属版本号（由 [_BodyState] 在底部操作栏写库成功后递增），
+  /// 透传给 [_CategoryBar] 触发重新加载。
+  final int categoriesRevision;
+
+  const _MetaBar({required this.photo, this.categoriesRevision = 0});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final ThemeData theme = Theme.of(context);
     return Padding(
-      padding: const EdgeInsets.all(12),
+      // 元信息左右 16、底部 12（滚动到末尾时留一点余量，不让最后一行贴边）。
+      padding: const EdgeInsets.only(left: 16, right: 16, top: 16, bottom: 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
@@ -299,38 +554,32 @@ class _MetaBar extends ConsumerWidget {
             children: <Widget>[
               StatusBadge(isUsed: photo.isUsed),
               const SizedBox(width: 12),
+              // 「标为已用 / 取消已用」已下沉到底部 [_ActionBar]，这里只留
+              // 标识与来源信息。Expanded 让两行文字占满剩余宽度（去掉按钮后
+              // 不会留下多余空隙）。
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Text('ID: ${photo.id}'),
-                    Text('来源相册: ${photo.sourceAlbum ?? '—'}'),
+                    Text('ID: ${photo.id}', style: theme.textTheme.bodyMedium),
+                    Text(
+                      '来源相册: ${photo.sourceAlbum ?? '—'}',
+                      style: theme.textTheme.bodyMedium,
+                    ),
                   ],
                 ),
               ),
-              FilledButton.icon(
-                icon: Icon(photo.isUsed ? Icons.remove_circle : Icons.check_circle),
-                label: Text(photo.isUsed ? '标为未用' : '标为已用'),
-                onPressed: () async {
-                  if (photo.id == null) return;
-                  await ref
-                      .read(photoRepositoryProvider)
-                      .markUsed(photo.id!, !photo.isUsed);
-                  if (context.mounted) {
-                    // 标记后刷新详情页数据。
-                    ref.invalidate(photoDetailProvider(photo.id!));
-                  }
-                },
-              ),
             ],
           ),
+          // 状态行与下一区块之间只留 12（视觉上属于同一组头部信息）。
           const SizedBox(height: 12),
           // 所属分类：展示或编辑照片所属分类。
-          _CategoryBar(photo: photo),
-          const SizedBox(height: 12),
+          _CategoryBar(photo: photo, revision: categoriesRevision),
+          // 区块之间统一 24 的分隔线。
+          Divider(height: 24, thickness: 1, color: theme.colorScheme.outlineVariant),
           // 详细信息：拍摄时间 / 尺寸 / 文件大小 / 类型 / 路径（解析 AssetEntity 与原文件）。
           _MetaInfo(photo: photo),
-          const SizedBox(height: 12),
+          Divider(height: 24, thickness: 1, color: theme.colorScheme.outlineVariant),
           // 备注区块：展示或编辑照片备注（层级浅，单条纯文本）。
           _NoteBlock(
             photo: photo,
@@ -371,26 +620,50 @@ class _MetaDetail {
 }
 
 /// 详细信息区块：解析 [AssetEntity] 与原文件，展示拍摄时间 / 尺寸 / 大小 / 类型 / 路径。
-class _MetaInfo extends StatelessWidget {
+class _MetaInfo extends StatefulWidget {
   final Photo photo;
 
   const _MetaInfo({required this.photo});
 
+  @override
+  State<_MetaInfo> createState() => _MetaInfoState();
+}
+
+class _MetaInfoState extends State<_MetaInfo> {
+  /// 元信息（拍摄时间/尺寸/大小/路径）只解析一次，避免每次 rebuild
+  /// 都重新读 AssetEntity 与文件、并让信息区闪回转圈。
+  late Future<_MetaDetail?> _future;
+
+  @override
+  void initState() {
+    super.initState();
+    _future = _resolve();
+  }
+
+  @override
+  void didUpdateWidget(_MetaInfo oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.photo.id != widget.photo.id ||
+        oldWidget.photo.mediaRef != widget.photo.mediaRef) {
+      _future = _resolve();
+    }
+  }
+
   Future<_MetaDetail?> _resolve() async {
     String? date, dim, size, mime, path;
     try {
-      final pm.AssetEntity? entity = photo.mediaRef.isUri
-          ? await pm.AssetEntity.fromId(photo.mediaRef.value)
+      final pm.AssetEntity? entity = widget.photo.mediaRef.isUri
+          ? await pm.AssetEntity.fromId(widget.photo.mediaRef.value)
           : null;
       if (entity != null) {
         mime = entity.mimeType;
-        final DateTime dt = entity.createDateTime;
+        final DateTime dt = assetTakenTime(entity);
         String p2(int n) => n.toString().padLeft(2, '0');
         date =
             '${dt.year}-${p2(dt.month)}-${p2(dt.day)} ${p2(dt.hour)}:${p2(dt.minute)}';
         dim = '${entity.width} × ${entity.height}';
       }
-      final File? file = await photo.resolveFile();
+      final File? file = await widget.photo.resolveFile();
       if (file != null) {
         path = file.path;
         size = _formatBytes(await file.length());
@@ -403,9 +676,10 @@ class _MetaInfo extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final ThemeData theme = Theme.of(context);
+    final ColorScheme scheme = theme.colorScheme;
     return FutureBuilder<_MetaDetail?>(
-      future: _resolve(),
+      future: _future,
       builder: (BuildContext ctx, AsyncSnapshot<_MetaDetail?> snap) {
         if (snap.connectionState != ConnectionState.done) {
           return const Padding(
@@ -417,8 +691,8 @@ class _MetaInfo extends StatelessWidget {
         final List<List<String>> rows = <List<String>>[
           if (d?.date != null) <String>['拍摄时间', d!.date!],
           // 视频时长（导入时入库，无需解析实体）。
-          if (photo.isVideo && photo.durationLabel != null)
-            <String>['时长', photo.durationLabel!],
+          if (widget.photo.isVideo && widget.photo.durationLabel != null)
+            <String>['时长', widget.photo.durationLabel!],
           if (d?.dimension != null) <String>['尺寸', d!.dimension!],
           if (d?.size != null) <String>['文件大小', d!.size!],
           if (d?.mime != null) <String>['类型', d!.mime!],
@@ -428,25 +702,27 @@ class _MetaInfo extends StatelessWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Row(
-              children: <Widget>[
-                Icon(Icons.info_outline, size: 18, color: scheme.onSurfaceVariant),
-                SizedBox(width: 6),
-                Text('详细信息', style: TextStyle(fontWeight: FontWeight.bold)),
-              ],
-            ),
-            const SizedBox(height: 6),
-            for (final List<String> r in rows)
+            _sectionTitle(context, Icons.info_outline, '详细信息'),
+            const SizedBox(height: 8),
+            // 键值对：左列标签定宽 72（各行列对齐），右列 Expanded 支持长路径
+            // 多行换行；相邻两行之间固定 6 的间距（第一行不加）。
+            for (int i = 0; i < rows.length; i++)
               Padding(
-                padding: const EdgeInsets.symmetric(vertical: 3),
+                padding: EdgeInsets.only(top: i == 0 ? 0 : 6),
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
                     SizedBox(
                       width: 72,
-                      child: Text(r[0], style: TextStyle(color: scheme.onSurfaceVariant)),
+                      child: Text(
+                        rows[i][0],
+                        style: theme.textTheme.bodyMedium
+                            ?.copyWith(color: scheme.onSurfaceVariant),
+                      ),
                     ),
-                    Expanded(child: Text(r[1])),
+                    Expanded(
+                      child: Text(rows[i][1], style: theme.textTheme.bodyMedium),
+                    ),
                   ],
                 ),
               ),
@@ -457,170 +733,26 @@ class _MetaInfo extends StatelessWidget {
   }
 }
 
-/// 全屏手势层（原始指针方案，不参与手势竞技场）。
+/// 元信息区块小标题：图标 + 统一排版的标题文字。
 ///
-/// - 非全屏：**下拉跟手**（图片随手指阻尼下移），松手时位移达阈值 → 进入
-///   全屏，否则回弹；也支持快速下滑轻扫（位移超阈值、垂直为主、时长短）。
-/// - 全屏：**上拉跟手**，松手位移达阈值 → 退出全屏；轻点也退出全屏。
-///
-/// 为什么不用 [GestureDetector]：内层 PhotoView 的缩放/平移手势识别器会在
-/// 手势竞技场中胜出，垂直拖动被其消费，外层 onVerticalDragEnd 基本无法
-/// 触发。[Listener] 直接接收原始指针事件，与 PhotoView 缩放互不干扰。
-/// 「快速轻扫」判据（时长 + 位移方向）避免缩放态慢速拖图误触发。
-class _SwipeLayer extends StatefulWidget {
-  final bool fullscreen;
-  final VoidCallback onToggleFullscreen;
-  final Widget child;
-  /// PhotoView 缩放状态：放大态下拖图属于查看平移，跳过全屏手势判定。
-  final PhotoViewScaleStateController? scaleStateController;
-  /// 全屏态「轻点」是否退出全屏（默认 true，保持照片既有行为）。
-  ///
-  /// 视频传 false：全屏下把轻点交给 [VideoPane] 自行处理（切换播放/暂停），
-  /// 避免「点画面想暂停却被判为退出全屏」。无论取值如何，全屏「上滑」退出
-  /// 路径始终保留。
-  final bool tapExitsFullscreen;
-
-  const _SwipeLayer({
-    required this.fullscreen,
-    required this.onToggleFullscreen,
-    required this.child,
-    this.scaleStateController,
-    this.tapExitsFullscreen = true,
-  });
-
-  @override
-  State<_SwipeLayer> createState() => _SwipeLayerState();
-}
-
-class _SwipeLayerState extends State<_SwipeLayer> {
-  /// 快速轻扫判定：最小垂直位移（逻辑像素）。
-  static const double _swipeThreshold = 80;
-
-  /// 跟手拖拽提交阈值：跟手位移达到该值，松手即切换全屏态。
-  static const double _dragCommitOffset = 140;
-
-  /// 「轻扫」的最大时长：超过则视为拖拽/缩放操作，不按轻扫判定。
-  static const Duration _swipeMaxDuration = Duration(milliseconds: 600);
-
-  /// 进入跟手的判定：纵向位移超过该值且纵向分量明显大于横向。
-  static const double _dragStartThreshold = 12;
-
-  Offset? _downPos;
-  DateTime? _downAt;
-  // 跟手位移（逻辑像素，正=下拉 / 负=上拉），已带 0.5 阻尼。
-  double _dragDy = 0;
-  bool _dragging = false;
-  // 本次手势期间图片曾处于放大态：平移查看，松手不触发全屏切换。
-  bool _zoomedDuringGesture = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return Listener(
-      behavior: HitTestBehavior.translucent,
-      onPointerDown: (PointerDownEvent e) {
-        _downPos = e.position;
-        _downAt = DateTime.now();
-        _dragging = false;
-        _dragDy = 0;
-        _zoomedDuringGesture = false;
-      },
-      onPointerMove: (PointerMoveEvent e) {
-        final Offset? down = _downPos;
-        if (down == null) return;
-        // 放大态（用户已缩放图片）：拖动属于查看平移，不做全屏手势判定。
-        final PhotoViewScaleState? ss =
-            widget.scaleStateController?.scaleState;
-        if (ss != null && ss != PhotoViewScaleState.initial) {
-          _zoomedDuringGesture = true;
-          if (_dragging) {
-            // 已在跟手中突然进入放大态（如双指缩放）：复位跟手位移。
-            setState(() {
-              _dragging = false;
-              _dragDy = 0;
-            });
-          }
-          return;
-        }
-        final double dy = e.position.dy - down.dy;
-        final double dx = e.position.dx - down.dx;
-        // 仅纵向意图明显时进入跟手，避免干扰横向翻页与缩放。
-        if (!_dragging && dy.abs() > _dragStartThreshold && dy.abs() > dx.abs() * 1.5) {
-          _dragging = true;
-        }
-        if (!_dragging) return;
-        setState(() => _dragDy = dy * 0.5);
-      },
-      onPointerUp: (PointerUpEvent e) => _handleUp(e.position),
-      onPointerCancel: (PointerCancelEvent e) => _reset(),
-      // 跟手时无动画实时跟随；松手后 220ms 缓动回弹（或保持切换后的位置）。
-      child: AnimatedContainer(
-        duration: _dragging
-            ? Duration.zero
-            : const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic,
-        transform: Matrix4.translationValues(0, _dragDy, 0),
-        child: widget.child,
+/// 「详细信息 / 所属分类 / 备注」三处共用，保证字号与颜色一致
+/// （titleSmall + onSurfaceVariant，与正文形成层级但不喧宾夺主）。
+Widget _sectionTitle(BuildContext context, IconData icon, String text) {
+  final ThemeData theme = Theme.of(context);
+  final ColorScheme scheme = theme.colorScheme;
+  return Row(
+    children: <Widget>[
+      Icon(icon, size: 18, color: scheme.onSurfaceVariant),
+      const SizedBox(width: 6),
+      Text(
+        text,
+        style: theme.textTheme.titleSmall?.copyWith(
+          color: scheme.onSurfaceVariant,
+          fontWeight: FontWeight.w600,
+        ),
       ),
-    );
-  }
-
-  void _reset() {
-    _downPos = null;
-    _downAt = null;
-    _zoomedDuringGesture = false;
-    if (_dragging || _dragDy != 0) {
-      setState(() {
-        _dragging = false;
-        _dragDy = 0;
-      });
-    }
-  }
-
-  void _handleUp(Offset pos) {
-    final Offset? down = _downPos;
-    final DateTime? downAt = _downAt;
-    final bool wasDragging = _dragging;
-    final double committedDy = _dragDy;
-    final bool wasZoomed = _zoomedDuringGesture;
-    _reset();
-    if (down == null || downAt == null) return;
-
-    final Offset delta = pos - down;
-    final bool isTap = delta.distance < 12;
-    final bool quick = DateTime.now().difference(downAt) < _swipeMaxDuration;
-
-    if (widget.fullscreen) {
-      if (isTap) {
-        // 视频（tapExitsFullscreen=false）在全屏下的轻点由播放器自行处理：
-        // 此处直接返回，既不退出全屏，也不进入下面的上滑判定。
-        if (widget.tapExitsFullscreen) widget.onToggleFullscreen();
-        return;
-      }
-      if (wasZoomed) {
-        return; // 放大态平移查看，不触发全屏切换
-      }
-      // 全屏态：上滑退出（跟手位移达阈值，或快速上滑轻扫）。
-      final bool isSwipeUp = -delta.dy > _swipeThreshold &&
-          delta.dy < 0 &&
-          delta.dy.abs() > 2 * delta.dx.abs() &&
-          quick;
-      if ((wasDragging && -committedDy > _dragCommitOffset) || isSwipeUp) {
-        widget.onToggleFullscreen();
-      }
-      return;
-    }
-
-    if (wasZoomed) {
-      return; // 放大态平移查看，不触发全屏切换
-    }
-    // 非全屏：下滑进入全屏（跟手位移达阈值，或快速下滑轻扫）。
-    final bool isSwipeDown = delta.dy > _swipeThreshold &&
-        delta.dy > 2 * delta.dx.abs() &&
-        quick;
-    if ((wasDragging && committedDy > _dragCommitOffset) || isSwipeDown) {
-      widget.onToggleFullscreen();
-    }
-  }
+    ],
+  );
 }
 
 /// 所属分类区块：展示照片当前归属的分类，并提供编辑入口。
@@ -629,7 +761,13 @@ class _SwipeLayerState extends State<_SwipeLayer> {
 class _CategoryBar extends ConsumerStatefulWidget {
   final Photo photo;
 
-  const _CategoryBar({required this.photo});
+  /// 分类归属版本号：变化时重新拉取本区块的分类列表。
+  ///
+  /// 外部（底部操作栏的「归入分类」）写库后无法直接调用本 State 的方法，
+  /// 用版本号传信号比 GlobalKey 更省事，也不会因为 widget 重建顺序变化失效。
+  final int revision;
+
+  const _CategoryBar({required this.photo, this.revision = 0});
 
   @override
   ConsumerState<_CategoryBar> createState() => _CategoryBarState();
@@ -644,6 +782,16 @@ class _CategoryBarState extends ConsumerState<_CategoryBar> {
   void initState() {
     super.initState();
     _loadCategories();
+  }
+
+  @override
+  void didUpdateWidget(_CategoryBar oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 底部操作栏改了归属，或左右滑动切到了另一张照片：重新拉分类列表。
+    if (oldWidget.revision != widget.revision ||
+        oldWidget.photo.id != widget.photo.id) {
+      _loadCategories();
+    }
   }
 
   Future<void> _loadCategories() async {
@@ -676,10 +824,8 @@ class _CategoryBarState extends ConsumerState<_CategoryBar> {
       children: <Widget>[
         Row(
           children: <Widget>[
-            Icon(Icons.folder, size: 18, color: scheme.onSurfaceVariant),
-            const SizedBox(width: 6),
-            const Text('所属分类', style: TextStyle(fontWeight: FontWeight.bold)),
-            const Spacer(),
+            // 小标题：与「详细信息 / 备注」统一排版。
+            Expanded(child: _sectionTitle(context, Icons.folder, '所属分类')),
             TextButton.icon(
               icon: const Icon(Icons.edit, size: 18),
               label: const Text('编辑分类'),
@@ -687,7 +833,7 @@ class _CategoryBarState extends ConsumerState<_CategoryBar> {
             ),
           ],
         ),
-        const SizedBox(height: 6),
+        const SizedBox(height: 8),
         // 分类加载态 / 空态 / 有分类态：整体作为单个列表项，避免 collection-for
         // 与 if/else 表达式链在列表上下文里的解析歧义。
         if (_loading)
@@ -706,8 +852,8 @@ class _CategoryBarState extends ConsumerState<_CategoryBar> {
               style: TextStyle(color: scheme.onSurfaceVariant))
         else
           Wrap(
-            spacing: 6,
-            runSpacing: 6,
+            spacing: 8,
+            runSpacing: 8,
             children: <Widget>[
               for (final ({int id, String name}) cat in _categories)
                 _CategoryChip(
@@ -771,10 +917,8 @@ class _NoteBlock extends StatelessWidget {
       children: <Widget>[
         Row(
           children: <Widget>[
-            Icon(Icons.note, size: 18, color: scheme.onSurfaceVariant),
-            const SizedBox(width: 6),
-            const Text('备注', style: TextStyle(fontWeight: FontWeight.bold)),
-            const Spacer(),
+            // 小标题：与「详细信息 / 所属分类」统一排版。
+            Expanded(child: _sectionTitle(context, Icons.note, '备注')),
             TextButton.icon(
               icon: const Icon(Icons.edit, size: 18),
               label: const Text('编辑备注'),
@@ -782,7 +926,7 @@ class _NoteBlock extends StatelessWidget {
             ),
           ],
         ),
-        const SizedBox(height: 6),
+        const SizedBox(height: 8),
         if (photo.note != null && photo.note!.isNotEmpty)
           Container(
             width: double.infinity,

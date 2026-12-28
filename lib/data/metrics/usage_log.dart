@@ -29,14 +29,43 @@ class UsageLog {
 
   Directory? _cacheDir;
 
+  /// 日志上限：超过则裁掉旧的一半（本地度量文件不该无限增长）。
+  static const int _kMaxBytes = 512 * 1024;
+
+  /// 写入串行化队列。
+  ///
+  /// `log()` 是 fire-and-forget，若多处并发 append 同一文件，两个
+  /// `writeAsString(mode: append)` 可能交错，把一行 JSON 写坏——而读取侧
+  /// 一旦遇到坏行，整份统计都会崩掉。用 Future 链保证严格顺序。
+  Future<void> _writeChain = Future<void>.value();
+
   /// 记录一个事件（fire-and-forget：失败静默，绝不影响业务流程）。
   ///
   /// [event]：短横线小写事件名，如 `app_open` / `search_performed`；
   /// [params]：附加参数（可序列化标量）。
-  Future<void> log(String event, {Map<String, Object?>? params}) async {
+  Future<void> log(String event, {Map<String, Object?>? params}) {
+    // catchError 兜底：_append 内部虽然吞了异常，但只要将来有人在 try 之外
+    // 加一行会抛的代码，整条链就会卡死、此后所有日志静默丢失。
+    _writeChain = _writeChain
+        .then((_) => _append(event, params))
+        .catchError((Object _) {});
+    return _writeChain;
+  }
+
+  /// 实际落盘（由 [_writeChain] 串行调用）。
+  Future<void> _append(String event, Map<String, Object?>? params) async {
     try {
       final Directory dir = await _ensureDir();
       final File file = File(p.join(dir.path, _fileName));
+      // 超限先裁剪：保留较新的一半，避免文件无限膨胀。
+      if (await file.exists() && await file.length() > _kMaxBytes) {
+        final List<String> lines = await file.readAsLines();
+        final int keepFrom = lines.length ~/ 2;
+        await file.writeAsString(
+          '${lines.sublist(keepFrom).join('\n')}\n',
+          mode: FileMode.write,
+        );
+      }
       final Map<String, Object?> line = <String, Object?>{
         'ts': DateTime.now().toIso8601String(),
         'event': event,
@@ -56,11 +85,18 @@ class UsageLog {
       final File file = File(p.join(dir.path, _fileName));
       if (!await file.exists()) return const <Map<String, Object?>>[];
       final List<String> lines = await file.readAsLines();
-      return <Map<String, Object?>>[
-        for (final String line in lines)
-          if (line.trim().isNotEmpty)
-            jsonDecode(line) as Map<String, Object?>,
-      ];
+      final List<Map<String, Object?>> events = <Map<String, Object?>>[];
+      for (final String line in lines) {
+        final String text = line.trim();
+        if (text.isEmpty) continue;
+        try {
+          final Object? decoded = jsonDecode(text);
+          if (decoded is Map<String, Object?>) events.add(decoded);
+        } catch (_) {
+          // 单行损坏（历史并发写遗留）只跳过该行，不影响其余统计。
+        }
+      }
+      return events;
     } catch (_) {
       return const <Map<String, Object?>>[];
     }

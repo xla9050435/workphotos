@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:photo_manager/photo_manager.dart' as pm;
 
+import 'package:work_photos/core/utils/asset_time.dart';
 import 'package:work_photos/core/utils/duration_format.dart';
 import 'package:work_photos/data/models/category.dart';
 import 'package:work_photos/features/classify/category_sort.dart';
@@ -17,14 +18,19 @@ import 'package:work_photos/widgets/thumbnail.dart';
 /// [onCaptureMore] 为「继续拍摄」回调：返回一批新的新增项（连拍），返回
 /// null / 空表示取消或未识别到。为 null 时不显示「继续拍摄」按钮。
 ///
-/// 返回成功导入的条数；用户点「取消」/关闭则返回 null。
-Future<int?> showQuickImportSheet(
+/// 返回导入结果；用户点「取消」/关闭则返回 null。
+///
+/// 返回值是 `(imported, total)` 而不是单个条数：`imported` 只是**真正新增**
+/// 的条数，全部撞上已有引用时它是 0。调用方只拿到 0 的话没法区分「用户取消了」
+/// 和「都导入过了」——之前就是这样，面板静默关闭、一个字都不提示，用户以为
+/// 照片丢了。
+Future<({int imported, int total})?> showQuickImportSheet(
   BuildContext context, {
   required List<pm.AssetEntity> assets,
   required String? albumLabel,
   Future<List<pm.AssetEntity>?> Function()? onCaptureMore,
 }) {
-  return showModalBottomSheet<int>(
+  return showModalBottomSheet<({int imported, int total})>(
     context: context,
     // 挂在根 Navigator 上：
     // 1) 返回键：返回拦截（BackButtonListener）只对根 Navigator 上的可 pop 路由让路，
@@ -132,26 +138,33 @@ class _QuickImportSheetState extends ConsumerState<_QuickImportSheet> {
   Future<void> _confirmImport() async {
     if (_busy || _assets.isEmpty) return;
     setState(() => _importing = true);
-    final repo = ref.read(photoRepositoryProvider);
-    final ImportController controller = ImportController(repo);
-    // 先导入并拿回新插入的 photo id（为分类分配所需，见 importFromAlbumIds）。
-    final List<int> ids = await controller.importAssetsReturningIds(
-      _assets,
-      album: widget.albumLabel,
-    );
-    if (ids.isNotEmpty && _selectedCategoryIds.isNotEmpty) {
-      // 直接按 UI 勾选集分配：勾子时已级联加入祖先，正常流程含父；
-      // 用户若显式取消某父，则只撤该父（与「归入分类」取消语义一致）。
-      final Set<int> targets = Set<int>.of(_selectedCategoryIds);
-      for (final int pid in ids) {
-        for (final int cid in targets) {
-          await repo.assignCategory(pid, cid);
-        }
+    try {
+      final repo = ref.read(photoRepositoryProvider);
+      final ImportController controller = ImportController(repo);
+      // 先导入并拿回新插入的 photo id（为分类分配所需，见 importFromAlbumIds）。
+      final List<int> ids = await controller.importAssetsReturningIds(
+        _assets,
+        album: widget.albumLabel,
+      );
+      if (ids.isNotEmpty && _selectedCategoryIds.isNotEmpty) {
+        // 直接按 UI 勾选集分配：勾子时已级联加入祖先，正常流程含父；
+        // 用户若显式取消某父，则只撤该父（与「归入分类」取消语义一致）。
+        // 走批量接口：N 张 × M 个分类放在同一事务里，避免上千次独立提交。
+        await repo.assignMultiple(ids, _selectedCategoryIds.toList());
       }
+      if (!mounted) return;
+      // 关闭并回传结果：total 用于让调用方区分「全部跳过」与「导入成功」。
+      Navigator.of(context).pop((imported: ids.length, total: _assets.length));
+    } catch (e) {
+      // 导入失败必须给出提示并复位进行中状态，否则按钮会永久禁用、
+      // 弹层也退不出去。
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('导入失败：$e')),
+      );
+    } finally {
+      if (mounted) setState(() => _importing = false);
     }
-    if (!mounted) return;
-    // 关闭并回传导入条数，由调用方展示结果提示。
-    Navigator.of(context).pop(ids.length);
   }
 
   @override
@@ -252,8 +265,8 @@ class _QuickImportSheetState extends ConsumerState<_QuickImportSheet> {
                         isVideo ? formatDuration(a.videoDuration) : null;
                     final String title = a.title ?? (isVideo ? '视频' : '照片');
                     final String subtitle = dur != null
-                        ? '${_dateText(a.createDateTime)} · 视频 $dur'
-                        : _dateText(a.createDateTime);
+                        ? '${_dateText(assetTakenTime(a))} · 视频 $dur'
+                        : _dateText(assetTakenTime(a));
                     return ListTile(
                       contentPadding: EdgeInsets.zero,
                       leading: ClipRRect(

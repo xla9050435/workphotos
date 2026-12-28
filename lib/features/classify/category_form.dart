@@ -13,12 +13,19 @@ List<int> categoryDescendantIds(List<Category> all, int rootId) {
     }
   }
   final List<int> result = <int>[];
+  // 已访问集合：分类树一旦成了环（A 的父是 B、B 的父是 A，或自己指向自己），
+  // 没有它的深度遍历会**永远不结束**——而这个函数是在 build / 表单初始化的
+  // 同步路径上调用的，界面会直接卡死，只能杀进程。SQL 侧的递归 CTE 用
+  // UNION 天然收敛（见 photo_dao._inCategorySubtree），这里必须同样去重。
+  final Set<int> visited = <int>{rootId};
   final List<int> stack = <int>[rootId];
   while (stack.isNotEmpty) {
     final int cur = stack.removeLast();
     for (final Category child in byParent[cur] ?? <Category>[]) {
-      result.add(child.id!);
-      stack.add(child.id!);
+      final int? id = child.id;
+      if (id == null || !visited.add(id)) continue; // 环 / 重复：跳过
+      result.add(id);
+      stack.add(id);
     }
   }
   return result;
@@ -234,7 +241,7 @@ class _CategoryFormState extends State<CategoryForm> {
             const SizedBox(height: 12),
             // 层级：选择父级分类（根分类可选"无"）。
             DropdownButtonFormField<int?>(
-              value: _parentId,
+              initialValue: _parentId,
               decoration: const InputDecoration(
                 labelText: '父级分类（层级）',
                 border: OutlineInputBorder(),

@@ -49,6 +49,12 @@ class MainActivity : FlutterActivity() {
 
         /** 应用信息 / 打开链接通道（与 app_native.dart 的通道名一致）。 */
         private const val APP_CHANNEL = "work_photos/app"
+
+        /** 导出通道：把私有目录文件经 MediaStore 落进公共下载目录。 */
+        private const val DOWNLOAD_CHANNEL = "work_photos/download"
+
+        /** 方法名：保存文件到公共下载目录。 */
+        private const val METHOD_SAVE_DOWNLOAD = "saveToDownload"
     }
 
     /**
@@ -95,6 +101,81 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        // 导出通道：把应用私有目录里的成品（PDF / ZIP）写进公共「下载」目录。
+        //
+        // Android 10（API 29）起 scoped storage 禁止应用用 File API 直接写
+        // /storage/emulated/0/Download——Dart 侧只能探测到"不可写"然后降级到
+        // 应用私有目录，用户以为导出成功却找不到文件。正确姿势是插入一条
+        // MediaStore.Downloads 记录，再往它给的输出流里拷贝字节。
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DOWNLOAD_CHANNEL)
+            .setMethodCallHandler { call: MethodCall, result: MethodChannel.Result ->
+                when (call.method) {
+                    METHOD_SAVE_DOWNLOAD -> {
+                        val path = call.argument<String>("path")
+                        val name = call.argument<String>("name")
+                        val mime = call.argument<String>("mime")
+                            ?: "application/octet-stream"
+                        if (path.isNullOrEmpty() || name.isNullOrEmpty()) {
+                            result.error("bad_args", "缺少 path / name 参数", null)
+                        } else {
+                            try {
+                                result.success(saveToDownload(File(path), name, mime))
+                            } catch (e: Exception) {
+                                result.error("save_failed", e.message ?: e.toString(), null)
+                            }
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    /**
+     * 把 [source] 复制到公共下载目录，返回落盘后的绝对路径。
+     *
+     * - API >= 29：MediaStore.Downloads + IS_PENDING，写完再发布，
+     *   失败则删掉半成品记录（避免下载目录里留下 0 字节僵尸文件）；
+     * - API <= 28：清单里已声明 WRITE_EXTERNAL_STORAGE，直接 File 写入后扫描媒体库。
+     */
+    private fun saveToDownload(source: File, name: String, mime: String): String {
+        if (!source.exists()) {
+            throw IllegalArgumentException("源文件不存在：${source.path}")
+        }
+        @Suppress("DEPRECATION")
+        val downloadDir =
+            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            if (!downloadDir.exists()) downloadDir.mkdirs()
+            val target = File(downloadDir, name)
+            source.inputStream().use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            }
+            MediaScannerConnection.scanFile(this, arrayOf(target.absolutePath), arrayOf(mime), null)
+            return target.absolutePath
+        }
+
+        val resolver = contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, name)
+            put(MediaStore.Downloads.MIME_TYPE, mime)
+            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri: Uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: throw IllegalStateException("MediaStore 插入失败（下载目录不可写）")
+        try {
+            resolver.openOutputStream(uri)?.use { out ->
+                source.inputStream().use { input -> input.copyTo(out) }
+            } ?: throw IllegalStateException("无法打开 MediaStore 输出流")
+            val publish = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+            resolver.update(uri, publish, null, null)
+        } catch (e: Exception) {
+            resolver.delete(uri, null, null)
+            throw e
+        }
+        return File(downloadDir, name).absolutePath
     }
 
     /**

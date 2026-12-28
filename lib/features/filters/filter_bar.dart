@@ -28,10 +28,12 @@ class FilterBar extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final PhotoFilter filter = ref.watch(gridFilterProvider);
-    // 分类按全局排序模式（默认名称升序）展示。
-    final List<Category> cats = ref.watch(sortedCategoryListProvider);
-    // 原始流：仅用于 loading / error 判定——sortedCategoryListProvider 把
-    // 二者都压成空列表，直接用它判空会在冷启动/出错时误渲染成「无分类」。
+    // 分类芯片用**树序**（父在前、子紧随其后），与分类管理页 / 归入分类弹层
+    // 完全一致；用扁平排序会出现「苹果 → 香蕉 → 苹果-子」这种父子被打散的
+    // 顺序，和分类页对不上。
+    final List<Category> cats = ref.watch(treeOrderedCategoryListProvider);
+    // 原始流：仅用于 loading / error 判定——treeOrderedCategoryListProvider
+    // 把二者都压成空列表，直接用它判空会在冷启动/出错时误渲染成「无分类」。
     final AsyncValue<List<Category>> catsAsync =
         ref.watch(categoryListProvider);
 
@@ -76,10 +78,101 @@ class FilterBar extends ConsumerWidget {
           _chip('未用', filter.status == UsedStatus.unused,
               () => _setStatus(ref, UsedStatus.unused)),
           const VerticalDivider(width: 16),
-          _dateChip(context, ref, filter),
-          for (int i = 0; i < _weekdayLabels.length; i++)
-            _weekdayChip(ref, filter, i + 1, _weekdayLabels[i]),
+          // 日期与星期几（1 + 7 个 chip）低频且占位大，收进底部抽屉，
+          // 避免整条筛选栏被拉成 15+ 个 chip、找"周三"要横滑很久。
+          _moreFilterChip(context, ref, filter),
         ],
+      ),
+    );
+  }
+
+  /// 「日期 / 星期」入口：把低频的两个维度收进底部抽屉。
+  ///
+  /// 有激活条件时 chip 高亮并标出数量，避免"筛选生效了但看不出在哪"。
+  Widget _moreFilterChip(
+      BuildContext context, WidgetRef ref, PhotoFilter filter) {
+    final int active =
+        (filter.date != null ? 1 : 0) + (filter.weekday != null ? 1 : 0);
+    return Padding(
+      padding: const EdgeInsets.only(right: 6),
+      child: FilterChip(
+        avatar: const Icon(Icons.tune, size: 18),
+        label: Text(active == 0 ? '日期 / 星期' : '日期 / 星期 · $active'),
+        selected: active > 0,
+        onSelected: (_) => _showMoreFilters(context, ref),
+      ),
+    );
+  }
+
+  Future<void> _showMoreFilters(BuildContext context, WidgetRef ref) {
+    return showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      // 挂根 Navigator：否则多选态下打开筛选抽屉按返回会先清空选中，
+      // 而且弹层盖不住底部导航栏（见 AppScaffold 里的说明）。
+      useRootNavigator: true,
+      builder: (BuildContext ctx) => Consumer(
+        builder: (BuildContext ctx, WidgetRef r, Widget? _) {
+          final PhotoFilter f = r.watch(gridFilterProvider);
+          final ThemeData theme = Theme.of(ctx);
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text('按日期与星期筛选', style: theme.textTheme.titleMedium),
+                  const SizedBox(height: 4),
+                  // 二者互斥，必须写出来：否则用户会以为能叠加，筛出空列表
+                  // 时完全不知道是被自己的组合条件挡掉的。
+                  Text(
+                    '「具体日期」与「星期几」二选一，选了其中一个会自动清掉另一个。',
+                    style: theme.textTheme.bodySmall
+                        ?.copyWith(color: theme.colorScheme.onSurfaceVariant),
+                  ),
+                  const SizedBox(height: 16),
+                  Text('具体日期', style: theme.textTheme.labelLarge),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    children: <Widget>[_dateChip(ctx, r, f)],
+                  ),
+                  const SizedBox(height: 20),
+                  Text('星期几（每周重复）', style: theme.textTheme.labelLarge),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: <Widget>[
+                      for (int i = 0; i < _weekdayLabels.length; i++)
+                        _weekdayChip(
+                            r, f, i + 1, '周${_weekdayLabels[i]}'),
+                    ],
+                  ),
+                  const SizedBox(height: 20),
+                  Row(
+                    children: <Widget>[
+                      TextButton.icon(
+                        icon: const Icon(Icons.filter_alt_off, size: 18),
+                        label: const Text('清除'),
+                        onPressed: () {
+                          _setDate(r, null);
+                          _setWeekday(r, null);
+                        },
+                      ),
+                      const Spacer(),
+                      FilledButton(
+                        onPressed: () => Navigator.of(ctx).pop(),
+                        child: const Text('完成'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -166,23 +259,32 @@ class FilterBar extends ConsumerWidget {
     );
   }
 
+  /// 设置具体日期，**并清掉星期筛选**。
+  ///
+  /// 「具体日期」与「星期几」语义互斥：同时生效意味着「某年某月某日 **且**
+  /// 那天是周一」，除了那一天恰好是周一，结果恒为空。用户看到的是「筛完
+  /// 一张照片都没有」，而两个 Chip 都亮着——很难想到是自己组合出的矛盾条件。
+  /// 所以选一个就清掉另一个，并在抽屉文案里写明。
   void _setDate(WidgetRef ref, DateTime? date) {
     final PhotoFilter f = ref.read(gridFilterProvider);
     ref.read(gridFilterProvider.notifier).state = PhotoFilter(
       categoryId: f.categoryId,
       status: f.status,
       date: date,
-      weekday: f.weekday,
+      // 只有「真的选了日期」才清星期；清除日期（date == null）时不动星期，
+      // 否则点「清除」会把两个都抹掉（抽屉里另有「清除」按钮干这件事）。
+      weekday: date == null ? f.weekday : null,
       onlyUncategorized: f.onlyUncategorized,
     );
   }
 
+  /// 设置星期筛选，**并清掉具体日期**（互斥原因见 [_setDate]）。
   void _setWeekday(WidgetRef ref, int? weekday) {
     final PhotoFilter f = ref.read(gridFilterProvider);
     ref.read(gridFilterProvider.notifier).state = PhotoFilter(
       categoryId: f.categoryId,
       status: f.status,
-      date: f.date,
+      date: weekday == null ? f.date : null,
       weekday: weekday,
       onlyUncategorized: f.onlyUncategorized,
     );

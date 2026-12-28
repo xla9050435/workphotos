@@ -7,6 +7,7 @@ import 'package:work_photos/core/utils/color_contrast.dart';
 import 'package:work_photos/features/classify/category_style.dart';
 import 'package:work_photos/features/me/settings_provider.dart';
 import 'package:work_photos/features/onboarding/gesture_coach.dart';
+import 'package:work_photos/services/app_native.dart';
 
 /// 设置页。
 ///
@@ -258,7 +259,19 @@ class SettingsPage extends ConsumerWidget {
           ListTile(
             leading: const Icon(Icons.info_outline),
             title: const Text('关于'),
-            subtitle: const Text('work_photos · 引用式照片管理 · v1.3.0'),
+            // 版本号不能硬编码：之前写死 'v1.3.0'，之后每次升版都忘了改，
+            // 用户报障时给出的版本是错的，排查方向直接跑偏。
+            // 这里读系统安装包的真实 versionName + versionCode。
+            subtitle: FutureBuilder<({String version, int build})>(
+              future: AppNative.getVersion(),
+              builder: (BuildContext ctx,
+                  AsyncSnapshot<({String version, int build})> snap) {
+                final ({String version, int build})? v = snap.data;
+                final String ver =
+                    v == null ? '…' : 'v${v.version}+${v.build}';
+                return Text('work_photos · 引用式照片管理 · $ver');
+              },
+            ),
           ),
         ],
       ),

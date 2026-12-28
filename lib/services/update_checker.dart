@@ -42,6 +42,19 @@ class UpdateInfo {
 /// 返回 null 表示已是最新；抛异常表示检查失败（网络 / HTTP 非 200 / JSON 解析）。
 /// 呈现方式由调用方决定：启动检查静默吞异常，手动检查提示「检查失败」。
 Future<UpdateInfo?> checkForUpdate() async {
+  // 桌面端（Windows/Linux/macOS）不检查更新。
+  //
+  // 原因有三：
+  // 1. 这套检查逻辑是给 Android 用的 —— 它比对的是 GitHub release 的
+  //    `+N` build 号并引导去下载 APK，桌面的分发形态不同（exe/MSIX）；
+  // 2. `AppNative.getVersion()` 读的是 Android 的 MethodChannel，桌面端
+  //    拿不到版本号（恒返回 0.0.0），会导致「永远提示有新版本」；
+  // 3. 桌面端目前没有自动更新通道，弹「去更新」只会把用户带到 APK 下载页。
+  //
+  // 桌面端的版本更新由用户手动下载新 exe 覆盖（见 docs/WINDOWS_DELIVERY.md）。
+  if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+    return null;
+  }
   final ({String version, int build}) local = await AppNative.getVersion();
   // 本地版本：versionName 三段 + PackageManager 给的 build 号。
   final _Ver localVer = _withBuild(_parse(local.version), local.build);
@@ -115,18 +128,26 @@ _Ver _withBuild(_Ver v, int build) => _Ver(v.major, v.minor, v.patch, build);
 
 /// 远端是否比本地新。
 ///
-/// **build 号优先**：发版常出现 versionName 不变、仅 build 递增（如 1.3.1+20 →
-/// 1.3.1+21）。若只比语义版本三段，会永远判定「已最新」而漏掉这类更新——这是
-/// build 号优先的根本原因。规则：双方 build 都存在且不同 → 由 build 决定；
-/// 否则（build 相同或任一方缺失）退回语义版本三段比较。
+/// **先比语义版本三段，三段相同才比 build**。
+///
+/// 这个顺序不能反。早期实现是「build 号优先」，理由是 versionName 不变、
+/// 只递增 build 的发版（1.3.1+20 → 1.3.1+21）也需要能被发现。但反过来会让
+/// 真正的大版本更新永远推不出去：本地 1.3.1+33，远端发了 1.4.0+1，
+/// build 1 < 33 → 判定「已最新」，用户在 1.3.1 上再也收不到 1.4.0。
+///
+/// 换成「语义版本优先、build 兜底」后两种场景都正确：
+/// - 1.3.1+33 vs 1.4.0+1  → 1.4.0 > 1.3.1，判定有更新；
+/// - 1.3.1+20 vs 1.3.1+21 → 三段相同，build 21 > 20，判定有更新。
 bool _remoteIsNewer(_Ver local, _Ver remote) {
-  if (remote.build != null && local.build != null) {
-    if (remote.build! != local.build!) return remote.build! > local.build!;
-    // build 相同 → 继续比语义版本（稳健兜底）。
-  }
   if (remote.major != local.major) return remote.major > local.major;
   if (remote.minor != local.minor) return remote.minor > local.minor;
-  return remote.patch > local.patch;
+  if (remote.patch != local.patch) return remote.patch > local.patch;
+  // 三段相同：靠 build 区分同一 versionName 下的多次发版。
+  // 任一方缺 build 就认为没有新版本（保守，避免重复提示同一版本）。
+  if (remote.build != null && local.build != null) {
+    return remote.build! > local.build!;
+  }
+  return false;
 }
 
 // —— 网络 ——

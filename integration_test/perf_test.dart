@@ -33,7 +33,7 @@ void main() {
     // 模拟 15 次快速滑动（上下交替，覆盖大列表滚动场景）。
     for (int i = 0; i < 15; i++) {
       await tester.fling(
-        tester.getCenter(find.byType(Scrollable).first),
+        find.byType(Scrollable).first,
         Offset(0, i.isEven ? -1200 : 1200),
         3000,
       );

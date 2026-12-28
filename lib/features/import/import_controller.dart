@@ -1,5 +1,6 @@
 import 'package:photo_manager/photo_manager.dart' as pm;
 
+import 'package:work_photos/core/utils/asset_time.dart';
 import 'package:work_photos/core/utils/media_ref.dart';
 import 'package:work_photos/data/models/import_item.dart';
 import 'package:work_photos/data/models/media_type.dart';
@@ -48,7 +49,7 @@ class ImportController {
       durationMs: isVideo ? e.videoDuration.inMilliseconds : null,
       width: e.width,
       height: e.height,
-      shotAt: e.createDateTime,
+      shotAt: assetTakenTime(e),
     );
   }
 }

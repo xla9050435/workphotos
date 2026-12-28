@@ -1,5 +1,3 @@
-import 'dart:ui';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 
@@ -29,7 +27,11 @@ class PerfTracker {
   static const Duration kJankThreshold = Duration(milliseconds: 20);
 
   /// 在 main 中尽早调用：开始计时冷启动并安装帧回调。
+  ///
+  /// release 包直接跳过：这些统计只服务线下度量，生产环境没有消费者，
+  /// 却会常驻帧回调并打印日志。
   static void install() {
+    if (kReleaseMode) return;
     _coldStart.start();
     if (_installed) return;
     _installed = true;

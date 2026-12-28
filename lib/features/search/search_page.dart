@@ -9,7 +9,6 @@ import 'package:work_photos/data/models/category.dart';
 import 'package:work_photos/data/models/photo.dart';
 import 'package:work_photos/features/search/search_provider.dart';
 import 'package:work_photos/providers/category_provider.dart';
-import 'package:work_photos/providers/photo_provider.dart';
 import 'package:work_photos/widgets/status_views.dart';
 import 'package:work_photos/widgets/thumbnail.dart';
 
@@ -70,12 +69,32 @@ class _SearchPageState extends ConsumerState<SearchPage> {
 
   Future<void> _pickDate({required bool isFrom}) async {
     final SearchQuery q = ref.read(searchQueryProvider);
-    final DateTime initial = (isFrom ? q.dateFrom : q.dateTo) ?? DateTime.now();
+    final DateTime now = DateTime.now();
+    // 选「起始」时把可选上限压到已选截止日，选「截止」时下限抬到已选起始日。
+    // 否则用户可以先选 10/20 再选 10/01，形成 from > to 的非法区间——查询
+    // 条件恒不成立，结果是空列表，而界面上两个日期都显示着，用户只会以为
+    // 「搜不到」而不是「区间搞反了」。
+    final DateTime? from = q.dateFrom;
+    final DateTime? to = q.dateTo;
+    final DateTime firstDate = DateTime(2000);
+    DateTime lastDate = now;
+    DateTime initial = (isFrom ? from : to) ?? now;
+
+    if (isFrom && to != null) {
+      lastDate = to.isBefore(now) ? to : now;
+    }
+    if (!isFrom && from != null) {
+      // 选截止：initialDate 必须落在 [from, now] 内。
+      if (initial.isBefore(from)) initial = from;
+    }
+    if (initial.isAfter(lastDate)) initial = lastDate;
+    if (initial.isBefore(firstDate)) initial = firstDate;
+
     final DateTime? picked = await showDatePicker(
       context: context,
       initialDate: initial,
-      firstDate: DateTime(2000),
-      lastDate: DateTime.now(),
+      firstDate: isFrom || from == null ? firstDate : from,
+      lastDate: lastDate,
     );
     if (picked == null || !mounted) return;
     ref.read(searchQueryProvider.notifier).state = SearchQuery(
@@ -102,8 +121,9 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     // 原始流：仅用于判断是否仍在加载 / 加载失败。
     final AsyncValue<List<Category>> catsAsync =
         ref.watch(categoryListProvider);
-    // 下拉候选：跟随全局分类排序模式（与筛选条 / 分类管理页一致）。
-    final List<Category> cats = ref.watch(sortedCategoryListProvider);
+    // 下拉候选：用**树序**（父在前、子紧随其后），与相册页筛选条 / 分类管理页
+    // 完全一致；扁平排序会把父子打散，两处顺序就对不上了。
+    final List<Category> cats = ref.watch(treeOrderedCategoryListProvider);
 
     return Scaffold(
       appBar: AppBar(title: const Text('搜索')),
@@ -143,7 +163,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
               children: <Widget>[
                 Expanded(
                   child: DropdownButtonFormField<int?>(
-                    value: query.categoryId,
+                    initialValue: query.categoryId,
                     isDense: true,
                     decoration: const InputDecoration(
                       labelText: '分类',

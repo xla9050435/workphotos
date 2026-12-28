@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 
 import 'package:work_photos/features/me/backup_page.dart';
 import 'package:work_photos/features/me/heart_survey_page.dart';
+import 'package:work_photos/features/me/relay_export_page.dart';
 import 'package:work_photos/features/me/settings_page.dart';
 import 'package:work_photos/features/me/update_flow.dart';
 import 'package:work_photos/services/app_native.dart';
@@ -80,6 +81,21 @@ class _MePageState extends State<MePage> {
             ),
           ),
           const Divider(),
+          // 交接包（v2 交接包模式）：把分类/已用/备注打包，配合
+          // LocalSend / 数据线等现成工具把照片传到电脑后自动对上。
+          ListTile(
+            leading: const Icon(Icons.inventory_2_outlined),
+            title: const Text('导出交接包（传到电脑）'),
+            subtitle: const Text('只打包档案关系，照片请用 LocalSend / 数据线另传'),
+            trailing: const Icon(Icons.chevron_right),
+            onTap: () {
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (BuildContext ctx) => const RelayExportPage(),
+                ),
+              );
+            },
+          ),
           // 备份与恢复（T4.3/R11）：元数据 JSON 本地导出 / 恢复。
           ListTile(
             leading: const Icon(Icons.backup_outlined),

@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:flutter/material.dart';
 import 'package:go_router/go_router.dart';
 
@@ -13,24 +15,68 @@ import 'package:work_photos/widgets/back_blocker.dart';
 /// go_router 的 `popRoute()` 更早拿到返回，所以**必须先让压在上面的路由
 /// （确认导入对话框等）优先消费**，否则会出现「对话框开着、按返回却把多选
 /// 清空、对话框还在」的怪现象。见下方 `routeAbove` 判断。
-Future<bool> _onBackButtonPressed(BuildContext context) async {
-  // 上层路由优先：ModalRoute（`showDialog` 默认 `useRootNavigator: true`，
-  // 所以落在根 Navigator 上）能 pop 时，本次返回应当关掉它，我们让路。
-  // 交给 go_router 走 popRoute() → 根 Navigator.canPop() → maybePop()。
-  final bool routeAbove =
-      Navigator.maybeOf(context, rootNavigator: true)?.canPop() ?? false;
-  if (routeAbove) {
+Future<bool> _onBackButtonPressed(
+  BuildContext context,
+  StatefulNavigationShell shell,
+) async {
+  // 本工程有**两个** Navigator：
+  //   外层 MaterialApp(home: PermissionGate)  → 一个 Navigator
+  //   内层 RouterApp → MaterialApp.router      → go_router 的 Navigator
+  // `rootNavigator: true` 拿到的是**最外层**那个，而不是 go_router 用的那个，
+  // 所以不能只用它判断「上面有没有弹层」。三条规则按顺序执行：
+  final NavigatorState? nearest = Navigator.maybeOf(context);
+  final NavigatorState? outermost =
+      Navigator.maybeOf(context, rootNavigator: true);
+
+  // 1) 弹层挂在更外层（`showModalBottomSheet(useRootNavigator: true)`）：
+  //    这类路由不归 go_router 管，交给它 popRoute 是弹不掉的，按返回会像
+  //    「什么都没发生」甚至直接退出应用。这里直接 pop 掉最外层的那一层。
+  if (outermost != null &&
+      !identical(outermost, nearest) &&
+      outermost.canPop()) {
+    await outermost.maybePop();
+    return true; // 已消费：关掉弹层就是本次返回的全部语义
+  }
+
+  // 2) 本层 Navigator 上还有对话框/弹层：让路给 go_router 的 popRoute。
+  if (nearest != null && nearest.canPop()) {
     debugPrint('[BackBlocker] back passed to route above (dialog/sheet)');
     return false;
   }
-  final bool consumed = BackBlocker.handleBack();
+
+  // 3) 没有上层路由：交给业务拦截器（退出多选等）。
+  //
+  // 只问**当前分支**的处理器：四个 tab 被 IndexedStack 长期保活，相册页
+  // 注册的拦截器在用户切到「导入」后依然挂在栈上。不隔离的话，在导入页按
+  // 返回会被不可见的相册页消费——相册悄悄清掉自己的选中集，导入页上什么
+  // 都没发生。
+  final String branch = branchKeyOf(
+    GoRouter.of(context).routeInformationProvider.value.uri.path,
+  );
+  final bool consumed = BackBlocker.handleBack(branch: branch);
   // 无条件 debugPrint（release 包同样输出）：真机装包后用
   //   adb logcat | grep BackBlocker
   // 就能确认「按返回时到底有没有拦截器、有没有被消费」，这是排查
   // 「按返回直接退出」最直接的一条证据。
-  debugPrint('[BackBlocker] back consumed=$consumed '
+  debugPrint('[BackBlocker] back consumed=$consumed branch=$branch '
       'handlers=${BackBlocker.count.value}');
-  return consumed;
+  if (consumed) return true;
+
+  // 4) 不在首页 tab：返回应先回到「相册」tab，而不是直接退出应用。
+  //    Material 的返回语义是「逐层向上」，底部导航的非首个目的地之上还有
+  //    一个"首页"层级；用户从「导入」按一次返回就退出会显得很突兀。
+  //
+  //    注意**不能**用 `StatefulNavigationShell.of(context)`：那个查找依赖
+  //    一个插在 Shell 子树内部的 InheritedWidget，而 [AppScaffold] 正是
+  //    builder 返回的那个 widget（在 scope 之外），`of` 内部的 `!` 会直接
+  //    抛 "Null check operator used on a null value"——异常让本次返回没有
+  //    被消费，用户看到的是「按返回直接退出应用」。直接用构造参数里的
+  //    shell 实例即可（它就是同一个对象）。
+  if (shell.currentIndex != 0) {
+    shell.goBranch(0);
+    return true;
+  }
+  return false;
 }
 
 /// 底部导航 Shell（B6，Material 3 NavigationBar）。
@@ -101,6 +147,38 @@ class AppScaffold extends StatelessWidget {
 
   const AppScaffold({super.key, required this.navigationShell});
 
+  /// 当前平台可见的导航目的地（顺序即显示顺序）。
+  ///
+  /// - 桌面：馆藏 / 分类 / 导入 / 我的 —— 电脑是"档案馆"，先看有哪些卷宗；
+  /// - 移动：相册 / 分类 / 导入 / 我的 —— 手机是"采集端"，打开就该看照片。
+  List<_NavDest> get _dests => _isDesktop
+      ? const <_NavDest>[
+          _NavDest(0, Icons.inventory_2_outlined, Icons.inventory_2, '馆藏'),
+          _NavDest(2, Icons.category_outlined, Icons.category, '分类'),
+          _NavDest(3, Icons.download_outlined, Icons.download, '导入'),
+          _NavDest(4, Icons.person_outlined, Icons.person, '我的'),
+        ]
+      : const <_NavDest>[
+          _NavDest(1, Icons.grid_view_outlined, Icons.grid_view, '相册'),
+          _NavDest(2, Icons.category_outlined, Icons.category, '分类'),
+          _NavDest(3, Icons.download_outlined, Icons.download, '导入'),
+          _NavDest(4, Icons.person_outlined, Icons.person, '我的'),
+        ];
+
+  static bool get _isDesktop =>
+      Platform.isWindows || Platform.isLinux || Platform.isMacOS;
+
+  /// 把当前分支下标映射回"可见列表"的下标。
+  ///
+  /// 若当前分支不在可见列表里（例如桌面端通过深链进了 /grid），
+  /// 归到第 0 项，避免 `NavigationBar` 因越界断言崩溃。
+  int get _selectedVisibleIndex {
+    final int i = _dests.indexWhere(
+      (_NavDest d) => d.branchIndex == navigationShell.currentIndex,
+    );
+    return i >= 0 ? i : 0;
+  }
+
   @override
   Widget build(BuildContext context) {
     // 注意：这里必须是 MaterialApp.router 的 Router 子树内的位置——
@@ -113,43 +191,56 @@ class AppScaffold extends StatelessWidget {
     // BackButtonListener.didUpdateWidget 里的 remove/add/takePriority，
     // 三次轻量调用，可接受。
     return BackButtonListener(
-      onBackButtonPressed: () => _onBackButtonPressed(context),
+      // Flutter 的 `onBackButtonPressed` 是 `ValueGetter<Future<bool>>`，
+      // Flutter 会 await 其结果（BackButtonDispatcher.invokeCallback）。
+      // 但 `handlePopRoute`（binding.dart）的语义是：**只要 observer 抛异常**，
+      // 就 catch + `FlutterError.reportError`，然后**照样往下走到
+      // `SystemNavigator.pop()` → 退出 App**。也就是说 handler 抛异常 ≈
+      // 直接退出，即使不崩进程。
+      //
+      // 这里给 `_onBackButtonPressed` 兜 try/catch：内部 `await outermost.maybePop()`
+      // 在与分享 / 归入分类面板自行 pop 竞态时可能抛错，兜住后返回 false，
+      // 保证按返回永远不会因为边界异常而杀掉整个应用。
+      // 全局异步异常兜底另见 main.dart 的 runZonedGuarded。
+      onBackButtonPressed: () async {
+        try {
+          return await _onBackButtonPressed(context, navigationShell);
+        } catch (error, stack) {
+          debugPrint('[BackBlocker] back handler error: $error\n$stack');
+          return false;
+        }
+      },
       child: Scaffold(
         // navigationShell 即当前激活分支的页面（StatefulShellRoute 已用
         // IndexedStack 维持各分支状态）。
         body: navigationShell,
         bottomNavigationBar: NavigationBar(
-          selectedIndex: navigationShell.currentIndex,
-          onDestinationSelected: (int index) =>
-              navigationShell.goBranch(index),
-          destinations: const <Widget>[
-            // index 0 → /grid 相册（开屏默认页）。
-            NavigationDestination(
-              icon: Icon(Icons.grid_view_outlined),
-              selectedIcon: Icon(Icons.grid_view),
-              label: '相册',
-            ),
-            // index 1 → /category 分类。
-            NavigationDestination(
-              icon: Icon(Icons.category_outlined),
-              selectedIcon: Icon(Icons.category),
-              label: '分类',
-            ),
-            // index 2 → /import 导入。
-            NavigationDestination(
-              icon: Icon(Icons.download_outlined),
-              selectedIcon: Icon(Icons.download),
-              label: '导入',
-            ),
-            // index 3 → /me 我的。
-            NavigationDestination(
-              icon: Icon(Icons.person_outlined),
-              selectedIcon: Icon(Icons.person),
-              label: '我的',
-            ),
+          // 导航栏显示的是"可见目的地"，而 goBranch 收的是**分支下标**。
+          // 桌面端用馆藏替换相册作为第一项，两者下标不同，必须显式映射
+          // （直接把 visibleIndex 传给 goBranch 会跳错分支）。
+          selectedIndex: _selectedVisibleIndex,
+          onDestinationSelected: (int visibleIndex) =>
+              navigationShell.goBranch(_dests[visibleIndex].branchIndex),
+          destinations: <Widget>[
+            for (final _NavDest d in _dests)
+              NavigationDestination(
+                icon: Icon(d.icon),
+                selectedIcon: Icon(d.selectedIcon),
+                label: d.label,
+              ),
           ],
         ),
       ),
     );
   }
+}
+
+/// 一个导航目的地：显示信息 + 对应的 shell 分支下标。
+class _NavDest {
+  final int branchIndex;
+  final IconData icon;
+  final IconData selectedIcon;
+  final String label;
+
+  const _NavDest(this.branchIndex, this.icon, this.selectedIcon, this.label);
 }

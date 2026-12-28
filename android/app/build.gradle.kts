@@ -1,7 +1,23 @@
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
+}
+
+/// 固定的发布签名（android/key.properties + android/app/work_photos.jks）。
+///
+/// 为什么要显式配置：默认 release 走 `signingConfigs.getByName("debug")`，
+/// 也就是用**本机** `~/.android/debug.keystore` 签——换一台电脑重新构建，
+/// 签名证书就变了，Android 会以 INSTALL_FAILED_UPDATE_INCOMPATIBLE 拒绝
+/// 覆盖安装，只能卸载重装（丢应用内数据）。固定 keystore 后，任何机器
+/// 打出来的包都能原地升级。
+val keystoreProperties = Properties()
+val keystorePropertiesFile = rootProject.file("key.properties")
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(FileInputStream(keystorePropertiesFile))
 }
 
 android {
@@ -29,11 +45,25 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        create("release") {
+            if (keystorePropertiesFile.exists()) {
+                keyAlias = keystoreProperties["keyAlias"] as String
+                keyPassword = keystoreProperties["keyPassword"] as String
+                storeFile = file(keystoreProperties["storeFile"] as String)
+                storePassword = keystoreProperties["storePassword"] as String
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = if (keystorePropertiesFile.exists()) {
+                signingConfigs.getByName("release")
+            } else {
+                // 没有 key.properties 时退回 debug 签名，保证小规模开发仍可打包。
+                signingConfigs.getByName("debug")
+            }
         }
     }
 }

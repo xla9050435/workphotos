@@ -1,7 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:work_photos/data/models/photo.dart';
-import 'package:work_photos/providers/database_provider.dart';
 import 'package:work_photos/providers/photo_provider.dart';
 
 /// 一次搜索的条件（R9）：关键词 + 分类 + 日期范围。

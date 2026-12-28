@@ -33,18 +33,27 @@ class PhotoGridItem extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final Set<int> selectedIds = ref.watch(selectionProvider);
-    final bool isSelected =
-        photo.id != null && selectedIds.contains(photo.id);
+    // 只订阅「这一格是否被选中」这一个布尔值。
+    //
+    // 早期是 `ref.watch(selectionProvider)`（整个 Set）：拖拽连选时每切换
+    // 一格，**所有可见瓦片都会重建**（每个瓦片含 6 层 Stack + 颜色解析），
+    // 万张图库拖起来必掉帧。用 select 后只有状态真正翻转的那一格重建。
+    final bool isSelected = ref.watch(selectionProvider.select(
+        (Set<int> s) => photo.id != null && s.contains(photo.id)));
     final bool isUsed = photo.isUsed;
     // 已用照片边框颜色：用户可在「我的 → 设置」中从 Google 推荐色板选择。
     final Color usedBorder =
         parseColorHex(ref.watch(settingsProvider).usedBorderHex);
 
     return GestureDetector(
-      onLongPress: () => _toggleSelection(ref),
+      // 长按只「加入」不「切换」：多选态下长按一张已选中的照片是为了接着
+      // 拖拽连选，若在这里 toggle 会把起点取消（取消最后一张还会直接退出
+      // 多选），拖拽随即中断。取消选中走点击。
+      onLongPress: () => _addToSelection(ref),
       onTap: () {
-        if (selectedIds.isNotEmpty) {
+        // 用 read 而不是 watch：点按那一刻才需要知道「当前是否多选态」，
+        // 没必要为此让每个瓦片订阅整个选中集。
+        if (ref.read(selectionProvider).isNotEmpty) {
           _toggleSelection(ref);
         } else if (photo.id != null) {
           // B6：非多选态点击进入详情页（位于 Shell 之外的 /photo/:id 路由），
@@ -153,6 +162,18 @@ class PhotoGridItem extends ConsumerWidget {
         ],
       ),
     );
+  }
+
+  /// 仅加入选中（长按入口）：已选中则保持不动，不产生任何状态写入。
+  ///
+  /// 与 [_toggleSelection] 分开是拖拽连选的正确性前提——长按是拖拽的起点，
+  /// 起点必须稳定保持选中，否则「长按已选中项 → 继续拖」会在第一帧取消它。
+  void _addToSelection(WidgetRef ref) {
+    final int? id = photo.id;
+    if (id == null) return;
+    final Set<int> current = ref.read(selectionProvider);
+    if (current.contains(id)) return; // 已是选中态：不写状态，避免无意义重建
+    ref.read(selectionProvider.notifier).state = <int>{...current, id};
   }
 
   void _toggleSelection(WidgetRef ref) {

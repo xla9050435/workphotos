@@ -47,6 +47,15 @@ app.*.map.json
 # Widget Preview related
 .widget_preview/
 
-# Local test assets (screenshots, adb dumps, DB copies)
-/_shots/
-/_testdata/
+# Local-only artifacts (screenshots, adb dumps, DB copies, logs, backups)
+/_local/
+
+# 固定发布签名：密钥与口令不进版本库
+android/key.properties
+android/app/*.jks
+
+# Agent workspace data, transient logs & local scripts
+/.workbuddy/
+/_analyze*.txt
+/android/build/
+/checkpoint_v1.3.1_*.ps1

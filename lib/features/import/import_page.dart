@@ -1,10 +1,13 @@
 import 'dart:collection';
+import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:photo_manager/photo_manager.dart' as pm;
 
+import 'package:work_photos/core/utils/asset_time.dart';
 import 'package:work_photos/data/repositories/photo_repository.dart';
 import 'package:work_photos/features/import/album_browser.dart';
 import 'package:work_photos/features/import/asset_sort.dart';
@@ -50,21 +53,28 @@ class _ImportPageState extends ConsumerState<ImportPage>
   String? _error;
   // 是否仅获得「部分访问」权限（Android 13+ 用户选了部分照片）。
   bool _isLimited = false;
+  // 视频权限（READ_MEDIA_VIDEO）是否被拒绝：拒绝时视频不显示，提示去设置。
+  bool _videoDenied = false;
+  // 本次进程是否已主动申请过视频权限（避免每次刷新都弹窗打扰）。
+  static bool _videoPermissionAsked = false;
   // 按日期筛选（同天，忽略时分秒）。null 表示不过滤。
   DateTime? _filterDate;
   // 按星期几筛选（1=周一 … 7=周日）。null 表示不过滤。
   int? _filterWeekday;
+  // 只看尚未导入本软件的系统相册照片（对齐「数量对不上」的排查需求）。
+  bool _onlyUnimported = false;
 
   // —— 系统返回拦截（分支页内 PopScope 拦不到，见 BackBlocker 说明）——
+  late final BackHandler _backHandler = _handleBack;
+
   /// 多选态下：返回 = 清空选中（消费本次返回）；非多选态不拦截。
-  late final BackHandler _backHandler = () {
+  bool _handleBack() {
     if (_selected.isNotEmpty) {
-      setState(() => _selected.clear());
-      _syncBackBlock(false); // 选中已清空 → 期望解除拦截
+      _clearSelection();
       return true;
     }
     return false;
-  };
+  }
 
   /// 期望状态：当前**应该**是否拦截系统返回（选中集非空即为 true）。
   bool _wantBackBlock = false;
@@ -94,6 +104,19 @@ class _ImportPageState extends ConsumerState<ImportPage>
   /// 实现：改选中态时只登记「期望」，真正的 push/pop 排到帧后执行；
   /// `_wantBackBlock`（期望）与 `_backBlocked`（真实注册状态）分开维护，
   /// 保证 dispose 时不会 pop 一个从未 push 过的 handler。
+  /// 修改筛选条件并清空多选。
+  ///
+  /// 为什么必须清空：筛选会把一部分已选媒体从网格里隐藏，但选中集仍在。
+  /// 底部继续显示「已选 N」、点导入会把看不见的媒体一起导入——用户完全
+  /// 无法核对要导入什么。这与相册页「筛选变化时清空选中」是同一套语义。
+  void _applyFilter(VoidCallback change) {
+    setState(() {
+      change();
+      _selected.clear();
+    });
+    _syncBackBlock(false);
+  }
+
   void _syncBackBlock(bool block) {
     if (block == _wantBackBlock) return; // 期望没变：无需排队
     _wantBackBlock = block;
@@ -106,7 +129,12 @@ class _ImportPageState extends ConsumerState<ImportPage>
       if (!mounted) return;
       if (_wantBackBlock == _backBlocked) return; // 已与期望一致
       if (_wantBackBlock) {
-        BackBlocker.push(_backHandler);
+        // 带分支 key：本页被 IndexedStack 保活，切走后不能再消费返回键
+        // （见 BackBlocker 类文档）。
+        BackBlocker.push(
+          _backHandler,
+          branch: branchKeyOf(GoRouterState.of(context).matchedLocation),
+        );
       } else {
         BackBlocker.pop(_backHandler);
       }
@@ -129,18 +157,26 @@ class _ImportPageState extends ConsumerState<ImportPage>
   /// （第 0 页即覆盖更长时间段；触底仍会继续加载）。
   static const int _pageSize = 300;
 
-  /// 分页查询过滤器：显式按拍摄时间「从新到旧」排序。
+  /// 分页查询过滤器：按**拍摄时间**（`datetaken`）从新到旧排序。
   ///
-  /// 关键修复：[pm.FilterOptionGroup] 默认 orders 为空，原生层（Android
-  /// MediaStore）无排序时按添加顺序（旧→新）返回，第 0 页只会拿到最老的
-  /// 100 张，界面上看就像「读不到最新照片」。显式指定 DESC 后，
-  /// 第 0 页即最新的 100 张，配合客户端排序顶部直接就是今天。
-  static pm.FilterOptionGroup _newestFirstFilter() => pm.FilterOptionGroup(
-        orders: <pm.OrderOption>[
-          const pm.OrderOption(
-            type: pm.OrderOptionType.createDate,
-            asc: false,
+  /// 不能用 `OrderOptionType.createDate`：photo_manager 的 `createDate` 在
+  /// Android 原生侧映射的是 `DATE_ADDED`（入库时间），不是拍摄时间。
+  /// 换机迁移后，几千张 2020 年的老照片是「今天」才入库的，`DATE_ADDED DESC`
+  /// 会把它们排在今天新拍的照片前面——第 0 页 300 张里全是 2020 老图，而
+  /// 系统相册「今天」那几百张新照片要翻几十页才出现，看起来就像两边的照片
+  /// 完全不一样。
+  ///
+  /// 这里用 [pm.CustomFilter] 直接按拍摄时间排：
+  /// `COALESCE(NULLIF(datetaken,0), date_modified*1000)`——`datetaken` 缺失
+  /// （截图/微信保存图常见）时退回文件修改时间（与 [assetTakenTime] 的
+  /// 兜底口径一致）；再以 `_id DESC` 做稳定 tie-break。
+  static pm.PMFilter _newestFirstFilter() => pm.CustomFilter.sql(
+        where: '',
+        orderBy: const <pm.OrderByItem>[
+          pm.OrderByItem.desc(
+            'COALESCE(NULLIF(datetaken,0), date_modified*1000)',
           ),
+          pm.OrderByItem.desc('_id'),
         ],
       );
 
@@ -170,8 +206,11 @@ class _ImportPageState extends ConsumerState<ImportPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
-      // 从系统设置页返回时，重新请求权限并刷新相册。
-      _loadAlbums();
+      // 从系统设置页 / 其它应用返回时刷新相册列表。
+      // 必须 preserveCurrent：用户可能正在某个相册里挑了几十张，切出去回来
+      // 若重建成「全部照片」并把选中集清空，前面的挑选全白做——这是很常见
+      // 的打断（看一眼微信、接个电话就回来）。
+      _loadAlbums(preserveCurrent: true);
     }
   }
 
@@ -181,7 +220,7 @@ class _ImportPageState extends ConsumerState<ImportPage>
   /// A) 显式选取「全部照片」相册（[pm.AssetPathEntity.isAll]），找不到再退回首个；
   /// B) 若处于「部分访问」（Android 13+ 选了部分照片，[pm.PermissionState.isLimited]），
   ///    不报错，仅置标志位由 UI 引导用户去设置开启完整权限。
-  Future<void> _loadAlbums() async {
+  Future<void> _loadAlbums({bool preserveCurrent = false}) async {
     // 并发保护：避免生命周期 resumed 与 presentLimited 回调同时触发两次查询互相干扰。
     if (_loading) return;
     setState(() {
@@ -189,6 +228,27 @@ class _ImportPageState extends ConsumerState<ImportPage>
       _error = null;
     });
     try {
+      // 视频权限单独申请：Android 14 上一旦 `READ_MEDIA_VISUAL_USER_SELECTED`
+      // 被授予（「部分访问」），photo_manager 的 havePermissions(common) 会
+      // 直接判定为已授权而**不再申请** READ_MEDIA_VIDEO，导致两边权限状态
+      // 不一致——系统相册能看到视频，本页却一张视频都读不到。用
+      // permission_handler 针对视频权限单独请求，绕过该判定。
+      if (Platform.isAndroid) {
+        try {
+          // 注意：READ_MEDIA_VISUAL_USER_SELECTED 已授予时，permission_handler
+          // 会把 READ_MEDIA_VIDEO 的「未授予」报告成 limited 而不是 denied，
+          // 所以这里以 isGranted 为唯一标准。
+          PermissionStatus vs = await Permission.videos.status;
+          if (!vs.isGranted && !_videoPermissionAsked) {
+            _videoPermissionAsked = true;
+            vs = await Permission.videos.request();
+          }
+          final bool denied = !vs.isGranted;
+          if (mounted) setState(() => _videoDenied = denied);
+        } catch (_) {
+          // 权限查询异常不阻断相册加载（图片仍可导入）
+        }
+      }
       final pm.PermissionState ps =
           await pm.PhotoManager.requestPermissionExtend();
       // 判定是否仅获得「部分访问」（limited）。
@@ -219,12 +279,31 @@ class _ImportPageState extends ConsumerState<ImportPage>
       // 并行预取各相册数量，写入 [_albumCounts]（id -> count）。
       _prefetchCounts(albums);
       if (albums.isNotEmpty) {
-        // 显式选取「全部照片」相册；找不到 isAll 再退回到 albums.first。
-        final pm.AssetPathEntity defaultAlbum = albums.firstWhere(
-          (pm.AssetPathEntity a) => a.isAll,
-          orElse: () => albums.first,
-        );
-        await _selectAlbum(defaultAlbum);
+        // 恢复场景：优先留在用户原来浏览的那个相册（按 id 匹配，因为
+        // AssetPathEntity 实例每次都新建，不能用 == 比较）。
+        pm.AssetPathEntity? keep;
+        if (preserveCurrent) {
+          final String? currentId = _currentAlbum?.id;
+          if (currentId != null) {
+            for (final pm.AssetPathEntity a in albums) {
+              if (a.id == currentId) {
+                keep = a;
+                break;
+              }
+            }
+          }
+        }
+        if (keep != null) {
+          await _selectAlbum(keep, clearSelection: false);
+        } else {
+          // 原相册已不存在（被删除/权限变化），或首次加载：
+          // 显式选取「全部照片」相册，找不到 isAll 再退回到 albums.first。
+          final pm.AssetPathEntity defaultAlbum = albums.firstWhere(
+            (pm.AssetPathEntity a) => a.isAll,
+            orElse: () => albums.first,
+          );
+          await _selectAlbum(defaultAlbum);
+        }
       }
     } catch (e) {
       if (mounted) {
@@ -247,14 +326,24 @@ class _ImportPageState extends ConsumerState<ImportPage>
   }
 
   /// 切换相册：重置分页并加载第 0 页。
-  Future<void> _selectAlbum(pm.AssetPathEntity album) async {
+  ///
+  /// [clearSelection] 为 false 时保留已选（仅用于「从后台返回、留在原相册」
+  /// 的刷新路径）：那种情况下列表内容没变，用户的选择理应保留。
+  Future<void> _selectAlbum(pm.AssetPathEntity album,
+      {bool clearSelection = true}) async {
     setState(() {
+      // 切换相册必须清空多选：否则上一相册选中的 AssetEntity 会残留，
+      // 底部仍显示「已选 N」，点导入会把看不见的旧相册照片一起导入，
+      // 且返回拦截（BackBlocker）不会解除。
+      if (clearSelection) _selected.clear();
       _currentAlbum = album;
       _loading = true;
       _assets = <pm.AssetEntity>[];
       _page = 0;
       _hasMore = true;
     });
+    // 保留选择时必须按实际选中情况同步拦截状态，不能无条件解除。
+    _syncBackBlock(_selected.isNotEmpty);
     try {
       final List<pm.AssetEntity> assets =
           await album.getAssetListPaged(page: 0, size: _pageSize);
@@ -348,6 +437,13 @@ class _ImportPageState extends ConsumerState<ImportPage>
   }
 
   /// 滑动连选「减模式」：仅移除选中（不切换）。
+  /// 清空多选（底部 ✕ 与返回拦截共用）。
+  void _clearSelection() {
+    if (_selected.isEmpty) return;
+    setState(() => _selected.clear());
+    _syncBackBlock(false);
+  }
+
   void _deselectAsset(pm.AssetEntity asset) {
     if (_selected.remove(asset)) {
       setState(() {});
@@ -359,6 +455,23 @@ class _ImportPageState extends ConsumerState<ImportPage>
   void _selectGroup(List<pm.AssetEntity> assets) {
     setState(() => _selected.addAll(assets));
     _syncBackBlock(true); // 全选后必然非空
+  }
+
+  /// 把**当前已加载**的全部未导入资产加入选择集，再走统一的「引用导入」
+  /// 确认流程。不自动扫完 12500 张：分批触底加载，避免一次全选不可核对。
+  void _selectUnimported(Set<String> importedRefs) {
+    final List<pm.AssetEntity> fresh = <pm.AssetEntity>[
+      for (final pm.AssetEntity a in _assets)
+        if (!importedRefs.contains(a.id)) a,
+    ];
+    if (fresh.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('当前已加载的照片都已导入，往下滑可加载更多')),
+      );
+      return;
+    }
+    setState(() => _selected.addAll(fresh));
+    _syncBackBlock(true);
   }
 
   /// 筛选条用的统一芯片样式（与 [FilterBar] 视觉一致）。
@@ -373,6 +486,19 @@ class _ImportPageState extends ConsumerState<ImportPage>
     );
   }
 
+  /// 排序 + 分组结果的缓存键与缓存值。
+  ///
+  /// 拖动连选时每切换一格都会 setState → build → `_buildGroups()`：上千张
+  /// 素材就是每帧一次 O(n log n) 排序 + 全量分组，明显掉帧。这里按
+  /// 「数据源实例 + 排序方向 + 两个筛选条件」缓存，选中变化不触发重算。
+  List<pm.AssetEntity>? _groupsSource;
+  bool? _groupsSort;
+  DateTime? _groupsDate;
+  int? _groupsWeekday;
+  bool? _groupsOnlyUnimported;
+  Set<String>? _groupsImportedRefs;
+  LinkedHashMap<String, List<pm.AssetEntity>>? _groupsCache;
+
   /// 客户端排序 + 按天分组（保序 [LinkedHashMap]）。
   ///
   /// 排序后依次应用日期 / 星期几筛选（均为可选），再按
@@ -381,14 +507,32 @@ class _ImportPageState extends ConsumerState<ImportPage>
   ///
   /// 排序键见 [compareAssetOrder]：拍摄时间为主键、资产 id 为次级键，且两个
   /// 键方向一致。**次级键不可省**——MediaStore 的拍摄时间只到秒，同秒照片
-  /// 是常态；而 [List.sort] 不稳定、本方法又每次 build 都重跑，缺 tie-break
-  /// 时同秒照片的相对顺序每次都可能不同，表现为「点一下选中，格子就换位」。
-  LinkedHashMap<String, List<pm.AssetEntity>> _buildGroups() {
+  /// 是常态；而 [List.sort] 不稳定，缺 tie-break 时同秒照片的相对顺序每次
+  /// 都可能不同，表现为「点一下选中，格子就换位」。缓存后顺序也随数据源固定。
+  LinkedHashMap<String, List<pm.AssetEntity>> _buildGroups(
+      Set<String> importedRefs) {
+    final LinkedHashMap<String, List<pm.AssetEntity>>? cached = _groupsCache;
+    if (cached != null &&
+        identical(_groupsSource, _assets) &&
+        _groupsSort == _sortNewToOld &&
+        _groupsDate == _filterDate &&
+        _groupsWeekday == _filterWeekday &&
+        _groupsOnlyUnimported == _onlyUnimported &&
+        identical(_groupsImportedRefs, importedRefs)) {
+      return cached;
+    }
+    _groupsSource = _assets;
+    _groupsSort = _sortNewToOld;
+    _groupsDate = _filterDate;
+    _groupsWeekday = _filterWeekday;
+    _groupsOnlyUnimported = _onlyUnimported;
+    _groupsImportedRefs = importedRefs;
+
     final List<pm.AssetEntity> sorted = List<pm.AssetEntity>.from(_assets);
     sorted.sort((pm.AssetEntity a, pm.AssetEntity b) => compareAssetOrder(
-          aTime: a.createDateTime,
+          aTime: assetTakenTime(a),
           aId: a.id,
-          bTime: b.createDateTime,
+          bTime: assetTakenTime(b),
           bId: b.id,
           newToOld: _sortNewToOld,
         ));
@@ -396,7 +540,7 @@ class _ImportPageState extends ConsumerState<ImportPage>
     List<pm.AssetEntity> filtered = sorted;
     if (_filterDate != null) {
       filtered = filtered.where((pm.AssetEntity a) {
-        final DateTime d = a.createDateTime;
+        final DateTime d = assetTakenTime(a);
         return d.year == _filterDate!.year &&
             d.month == _filterDate!.month &&
             d.day == _filterDate!.day;
@@ -405,26 +549,39 @@ class _ImportPageState extends ConsumerState<ImportPage>
     // 星期几筛选：createDateTime.weekday 相等。
     if (_filterWeekday != null) {
       filtered = filtered
-          .where((pm.AssetEntity a) => a.createDateTime.weekday == _filterWeekday)
+          .where((pm.AssetEntity a) => assetTakenTime(a).weekday == _filterWeekday)
+          .toList();
+    }
+    // 只看未导入：按 AssetEntity.id（即 MediaStore _id，与入库的
+    // media_ref_value 同口径）排除已导入项。
+    if (_onlyUnimported) {
+      filtered = filtered
+          .where((pm.AssetEntity a) => !importedRefs.contains(a.id))
           .toList();
     }
     final LinkedHashMap<String, List<pm.AssetEntity>> groups =
         LinkedHashMap<String, List<pm.AssetEntity>>();
     for (final pm.AssetEntity asset in filtered) {
-      final DateTime dt = asset.createDateTime;
+      final DateTime dt = assetTakenTime(asset);
       final String key = '${dt.year}年${dt.month}月${dt.day}日';
       groups.putIfAbsent(key, () => <pm.AssetEntity>[]).add(asset);
     }
+    _groupsCache = groups;
     return groups;
   }
 
   /// 引用导入前的二次确认：以网格预览即将导入的照片，确认后才真正写入。
   Future<void> _confirmImport() async {
     if (_selected.isEmpty) return;
+    // 先做一次快照：① Set.elementAt(i) 是 O(i) 的遍历，100 张就是 5050 次
+    // 迭代、每帧都算；② 弹窗期间 `_selected` 理论上仍可能被后台逻辑改动，
+    // 而 `itemCount` 是弹窗构建时定死的，集合变小会让 elementAt 直接越界
+    // 抛 RangeError（红屏）。
+    final List<pm.AssetEntity> preview = _selected.toList();
     final bool? confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('确认导入 ${_selected.length} 项媒体'),
+        title: Text('确认导入 ${preview.length} 项媒体'),
         content: SizedBox(
           width: double.maxFinite,
           height: 380,
@@ -440,9 +597,9 @@ class _ImportPageState extends ConsumerState<ImportPage>
                     crossAxisSpacing: 4,
                     mainAxisSpacing: 4,
                   ),
-                  itemCount: _selected.length,
+                  itemCount: preview.length,
                   itemBuilder: (c, i) =>
-                      Thumbnail(entity: _selected.elementAt(i), size: 150),
+                      Thumbnail(entity: preview[i], size: 150),
                 ),
               ),
             ],
@@ -465,17 +622,31 @@ class _ImportPageState extends ConsumerState<ImportPage>
 
   Future<void> _doImport() async {
     if (_selected.isEmpty) return;
-    final PhotoRepository repo = ref.read(photoRepositoryProvider);
-    final ImportController controller = ImportController(repo);
-    final int n = await controller.importAssets(
-      _selected.toList(),
-      album: _currentAlbum == null ? null : albumDisplayName(_currentAlbum!),
-    );
-    if (mounted) {
+    final int total = _selected.length;
+    try {
+      final PhotoRepository repo = ref.read(photoRepositoryProvider);
+      final ImportController controller = ImportController(repo);
+      final int n = await controller.importAssets(
+        _selected.toList(),
+        album: _currentAlbum == null ? null : albumDisplayName(_currentAlbum!),
+      );
+      if (!mounted) return;
       setState(() => _selected.clear());
       _syncBackBlock(false); // 导入完成清空选中 → 解除返回拦截
+      // 导入会跳过「库里已有同一张照片」的项。若不说清跳过了多少，
+      // 用户看到"选了 20 张只导入 3 张"会以为丢数据。
+      final int skipped = total - n;
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已引用导入 $n 项媒体（仅记录引用，未复制文件）')),
+        SnackBar(
+          content: Text(skipped > 0
+              ? '已导入 $n 项，跳过 $skipped 项（这些照片之前已导入过）'
+              : '已引用导入 $n 项媒体（仅记录引用，未复制文件）'),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('导入失败：$e')),
       );
     }
   }
@@ -527,7 +698,7 @@ class _ImportPageState extends ConsumerState<ImportPage>
         await album.getAssetListPaged(page: 0, size: 50);
     if (!mounted) return (captured: true, assets: const <pm.AssetEntity>[]);
     final List<pm.AssetEntity> fresh = page0
-        .where((pm.AssetEntity a) => a.createDateTime.isAfter(since))
+        .where((pm.AssetEntity a) => assetTakenTime(a).isAfter(since))
         .toList();
     return (captured: true, assets: fresh);
   }
@@ -549,20 +720,34 @@ class _ImportPageState extends ConsumerState<ImportPage>
     }
 
     final pm.AssetPathEntity? album = _currentAlbum;
-    final int? imported = await showQuickImportSheet(
+    final ({int imported, int total})? result = await showQuickImportSheet(
       context,
       assets: r.assets,
       albumLabel: album == null ? null : albumDisplayName(album),
       onCaptureMore: _onCaptureMore,
     );
     if (!mounted) return;
-    if (imported != null && imported > 0) {
+    if (result == null) return; // 用户取消
+    if (result.imported == 0) {
+      // 全部被去重跳过：必须说出来，否则面板一关什么都没发生，
+      // 用户会以为刚拍的照片没进库。
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已快速导入 $imported 项媒体（仅记录引用，未复制文件）')),
+        SnackBar(
+          content: Text('这 ${result.total} 项之前已导入过，已全部跳过'),
+        ),
       );
-      // 再刷一次，确保导入后列表状态最新。
-      await _loadAlbums();
+      return;
     }
+    final int skipped = result.total - result.imported;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(skipped > 0
+            ? '已快速导入 ${result.imported} 项，跳过 $skipped 项（之前已导入过）'
+            : '已快速导入 ${result.imported} 项媒体（仅记录引用，未复制文件）'),
+      ),
+    );
+    // 再刷一次，确保导入后列表状态最新。
+    await _loadAlbums();
   }
 
   /// 「继续拍摄」回调：再拉一次相机并返回新增项；取消 / 未识别返回 null。
@@ -585,6 +770,8 @@ class _ImportPageState extends ConsumerState<ImportPage>
   @override
   Widget build(BuildContext context) {
     final ColorScheme scheme = Theme.of(context).colorScheme;
+    final Set<String> importedRefs =
+        ref.watch(importedRefsProvider).value ?? const <String>{};
     // 注意：返回拦截的注册/注销**不在 build 里做**（旧实现就是这么踩坑的）：
     // 在 build 中改 BackBlocker.count 会触发 Shell 的 setState during build，
     // 详见 [_syncBackBlock]。现在改为在每个改变选中集的入口处调用它。
@@ -629,13 +816,19 @@ class _ImportPageState extends ConsumerState<ImportPage>
               child: Row(
                 children: <Widget>[
                   _filterChip(
+                    _onlyUnimported ? '只看未导入 ✓' : '只看未导入',
+                    _onlyUnimported,
+                    () => _applyFilter(
+                        () => _onlyUnimported = !_onlyUnimported),
+                  ),
+                  _filterChip(
                     _filterDate == null
                         ? '按日期'
                         : '${_filterDate!.month}/${_filterDate!.day}',
                     _filterDate != null,
                     () async {
                       if (_filterDate != null) {
-                        setState(() => _filterDate = null);
+                        _applyFilter(() => _filterDate = null);
                         return;
                       }
                       final DateTime? picked = await showDatePicker(
@@ -645,7 +838,7 @@ class _ImportPageState extends ConsumerState<ImportPage>
                         lastDate: DateTime.now(),
                       );
                       if (picked != null && mounted) {
-                        setState(() => _filterDate = picked);
+                        _applyFilter(() => _filterDate = picked);
                       }
                     },
                   ),
@@ -653,7 +846,7 @@ class _ImportPageState extends ConsumerState<ImportPage>
                     _filterChip(
                       _weekdayLabels[i],
                       _filterWeekday == i + 1,
-                      () => setState(() => _filterWeekday =
+                      () => _applyFilter(() => _filterWeekday =
                           _filterWeekday == i + 1 ? null : i + 1),
                     ),
                 ],
@@ -668,6 +861,43 @@ class _ImportPageState extends ConsumerState<ImportPage>
               ? const Center(child: CircularProgressIndicator())
               : Column(
                   children: <Widget>[
+                    // 视频权限被拒提示：视频不会出现在列表里，与系统相册看起来
+                    // 数量对不上。提供一键去设置，返回后 resumed 会重新加载。
+                    if (_videoDenied)
+                      Container(
+                        width: double.infinity,
+                        color: scheme.tertiaryContainer,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 8),
+                        child: Row(
+                          children: <Widget>[
+                            Icon(Icons.videocam_off_outlined,
+                                size: 18, color: scheme.onTertiaryContainer),
+                            const SizedBox(width: 8),
+                            Expanded(
+                              child: Text(
+                                '未允许访问视频，视频不会显示在导入列表里',
+                                style: TextStyle(
+                                    fontSize: 12,
+                                    color: scheme.onTertiaryContainer),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: () async {
+                                await Permission.videos.request();
+                                if (mounted) _loadAlbums();
+                              },
+                              child: const Text('允许'),
+                            ),
+                            TextButton(
+                              onPressed: () async {
+                                await openAppSettings();
+                              },
+                              child: const Text('去设置'),
+                            ),
+                          ],
+                        ),
+                      ),
                     // 部分访问权限引导条（可在设置中关闭显示）。
                     if (_isLimited &&
                         ref.watch(settingsProvider).showLimitedBanner)
@@ -689,9 +919,7 @@ class _ImportPageState extends ConsumerState<ImportPage>
                       ),
                     // 已加载进度提示：按天分组只显示「已加载」的照片，
                     // 未滚到底的照片不会出现——明确告知分页机制避免误解为丢失。
-                    if (_currentAlbum != null &&
-                        _assets.length <
-                            (_albumCounts[_currentAlbum!.id] ?? 0))
+                    if (_currentAlbum != null)
                       Container(
                         width: double.infinity,
                         // M3：信息条用 surfaceContainerHighest 底 +
@@ -701,14 +929,26 @@ class _ImportPageState extends ConsumerState<ImportPage>
                             .surfaceContainerHighest,
                         padding: const EdgeInsets.symmetric(
                             horizontal: 12, vertical: 6),
-                        child: Text(
-                          '已加载 ${_assets.length} / 共 ${_albumCounts[_currentAlbum!.id] ?? 0} 项，下滑到底自动加载更多',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: Theme.of(context)
-                                .colorScheme
-                                .onSurfaceVariant,
-                          ),
+                        child: Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: Text(
+                                _onlyUnimported
+                                    ? '已加载 ${_assets.length} / 共 ${_albumCounts[_currentAlbum!.id] ?? 0} 项 · 仅显示未导入'
+                                    : '已加载 ${_assets.length} / 共 ${_albumCounts[_currentAlbum!.id] ?? 0} 项 · 已导入 ${importedRefs.length} 项',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant,
+                                ),
+                              ),
+                            ),
+                            TextButton(
+                              onPressed: () => _selectUnimported(importedRefs),
+                              child: const Text('全选未导入'),
+                            ),
+                          ],
                         ),
                       ),
                     Expanded(
@@ -716,7 +956,8 @@ class _ImportPageState extends ConsumerState<ImportPage>
                         albums: _albums,
                         albumCounts: _albumCounts,
                         currentAlbum: _currentAlbum,
-                        grouped: _buildGroups(),
+                        importedRefs: importedRefs,
+                        grouped: _buildGroups(importedRefs),
                         sortNewToOld: _sortNewToOld,
                         selected: _selected,
                         loadingMore: _loadingMore,
@@ -738,8 +979,16 @@ class _ImportPageState extends ConsumerState<ImportPage>
           : BottomAppBar(
               child: Row(
                 children: <Widget>[
+                  // 退出多选：相册页的顶栏有 ✕，这里必须也给一个。
+                  // 长按改成「只加入不切换」之后，用户想取消选中要么逐个点
+                  // 右上角的小勾，要么按系统返回——两条路都不明显。
+                  IconButton(
+                    tooltip: '退出多选',
+                    icon: const Icon(Icons.close),
+                    onPressed: _clearSelection,
+                  ),
                   Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
                     child: Text('已选 ${_selected.length}'),
                   ),
                   const Spacer(),

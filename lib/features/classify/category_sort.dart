@@ -74,13 +74,17 @@ List<Category> treeOrdered(
     final List<Category> children =
         List<Category>.of(childrenOf[c.id] ?? <Category>[]);
     if (cmp != null) children.sort(cmp);
-    for (final Category child in children) dfs(child);
+    for (final Category child in children) {
+      dfs(child);
+    }
   }
 
   final List<Category> roots =
       List<Category>.of(childrenOf[null] ?? <Category>[]);
   if (cmp != null) roots.sort(cmp);
-  for (final Category root in roots) dfs(root);
+  for (final Category root in roots) {
+    dfs(root);
+  }
   // 兜底：若某分类的父指向不存在的节点，补到末尾，避免丢失。
   if (out.length < flat.length) {
     for (final Category c in flat) {

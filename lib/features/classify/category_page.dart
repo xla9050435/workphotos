@@ -220,7 +220,9 @@ class _CategoryPageState extends ConsumerState<CategoryPage> {
         padding: const EdgeInsets.symmetric(vertical: 8),
         // 关闭默认整行拖拽，仅拖拽手柄可触发排序，避免与编辑/删除按钮冲突。
         buildDefaultDragHandles: false,
-        onReorder: (int oldIndex, int newIndex) {
+        // onReorderItem（Flutter 3.41+）：newIndex 已是"移除后插入"的正确
+        // 下标，无需再像 onReorder 那样做 -1 修正。
+        onReorderItem: (int oldIndex, int newIndex) {
           _onReorder(ref, display, oldIndex, newIndex);
         },
         children: tiles,
@@ -313,10 +315,19 @@ class _CategoryPageState extends ConsumerState<CategoryPage> {
       ),
     );
     if (hex == null) return;
-    await ref
-        .read(categoryRepositoryProvider)
-        .updateColorForIds(_selected.toList(), hex);
-    if (mounted) setState(() => _selected = <int>{});
+    // 批量写库失败必须给出提示：原来没有 try/catch，异常直接冒成未处理的
+    // 异步异常（红屏/日志噪音），用户看到的是「点了颜色没反应，选中还在」。
+    try {
+      await ref
+          .read(categoryRepositoryProvider)
+          .updateColorForIds(_selected.toList(), hex);
+      if (mounted) setState(() => _selected = <int>{});
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('修改颜色失败：$e')));
+      }
+    }
   }
 
   /// 批量移动：从现有分类中选新父级（根分类可选）。
@@ -385,10 +396,18 @@ class _CategoryPageState extends ConsumerState<CategoryPage> {
           .moveAllTo(_selected.toList(), parentId);
       if (mounted) setState(() => _selected = <int>{});
     } on ArgumentError catch (e) {
+      // 防环校验失败（目标父级是自身或自己的后代）：属于可预期输入错误。
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text(e.message?.toString() ?? '移动失败')),
         );
+      }
+    } catch (e) {
+      // 其它失败（写库异常等）：同样要提示，否则选中集停在「已选 N 项」，
+      // 用户不知道是没生效还是还没写完，只会反复点。
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('移动失败：$e')));
       }
     }
   }
@@ -408,15 +427,27 @@ class _CategoryPageState extends ConsumerState<CategoryPage> {
             child: const Text('取消'),
           ),
           FilledButton(
+            style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(ctx).colorScheme.error,
+                foregroundColor: Theme.of(ctx).colorScheme.onError),
             onPressed: () => Navigator.of(ctx).pop(true),
             child: const Text('删除'),
           ),
         ],
       ),
     );
-    if (confirm != true) return;
-    await ref.read(categoryRepositoryProvider).deleteAll(_selected.toList());
-    if (mounted) setState(() => _selected = <int>{});
+    if (confirm != true || !mounted) return;
+    try {
+      await ref
+          .read(categoryRepositoryProvider)
+          .deleteAll(_selected.toList());
+      if (mounted) setState(() => _selected = <int>{});
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('删除失败：$e')));
+      }
+    }
   }
 
   // —— 原有：单分类增改 / 删除 / 排序 ——
@@ -427,6 +458,8 @@ class _CategoryPageState extends ConsumerState<CategoryPage> {
     final Category? result = await showModalBottomSheet<Category>(
       context: context,
       isScrollControlled: true,
+      // 挂根 Navigator：返回键优先关弹层、弹层能盖住底部导航栏。
+      useRootNavigator: true,
       builder: (ctx) => CategoryForm(
         // 传入完整分类集（顺序跟随当前排序模式），表单据此渲染父级候选。
         allCategories: ref.read(sortedCategoryListProvider),
@@ -436,17 +469,27 @@ class _CategoryPageState extends ConsumerState<CategoryPage> {
     );
     if (result == null) return;
     final repo = ref.read(categoryRepositoryProvider);
-    if (initial == null) {
-      await repo.insert(result);
-    } else {
-      await repo.update(result);
+    try {
+      if (initial == null) {
+        await repo.insert(result);
+      } else {
+        await repo.update(result);
+      }
+    } catch (e) {
+      // 写库失败（例如名称过长触发约束、库被锁）必须提示：表单已经关闭，
+      // 用户不会知道这次没保存成功。
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('${initial == null ? '新建' : '保存'}失败：$e')),
+        );
+      }
     }
   }
 
-  /// 拖拽排序后持久化新顺序（[ReorderableListView.onReorder] 回调）。
+  /// 拖拽排序后持久化新顺序（[ReorderableListView.onReorderItem] 回调）。
   ///
-  /// 按 Flutter 约定（下移时 newIndex 需 -1）在本地列表上重排，再写入数据库，
-  /// Riverpod 流会自动刷新列表顺序。
+  /// [onReorderItem] 传入的 newIndex 已经扣除被移出项（无需再 -1），
+  /// 直接移除后插入即为最终位置，再写入数据库，Riverpod 流会自动刷新顺序。
   ///
   /// 名称排序模式下拖拽 = 用户想要自定义顺序：先切回手动模式（并提示），
   /// 再把本次拖拽结果写成新的手动顺序，否则写入的 sortOrder 会被
@@ -457,6 +500,41 @@ class _CategoryPageState extends ConsumerState<CategoryPage> {
     int oldIndex,
     int newIndex,
   ) async {
+    if (oldIndex < 0 || oldIndex >= categories.length) return;
+    final Category moved = categories[oldIndex];
+
+    // 只允许**同一父级内**调整顺序。
+    //
+    // 列表是 DFS 树序，而持久化写的是「扁平下标 → sortOrder」，渲染时又按
+    // parentId 建树、同层再按 sortOrder 排。把子分类拖到别的父级附近时，
+    // 树结构会把它拉回原处——用户看到「拖了没反应」，但这一批 sortOrder
+    // 已经被改写，手动顺序被悄悄污染了。跨层级移动请用多选 → 移动到分类。
+    final List<Category> without = List<Category>.from(categories)
+      ..removeAt(oldIndex);
+    final int insertAt = newIndex.clamp(0, without.length);
+    final bool sameParent;
+    if (without.isEmpty) {
+      sameParent = true;
+    } else if (insertAt >= without.length) {
+      sameParent = without.last.parentId == moved.parentId;
+    } else if (insertAt <= 0) {
+      sameParent = without.first.parentId == moved.parentId;
+    } else {
+      // 插入点两侧任一邻居同父即可（同层拖动时左邻是它原来的前一项）。
+      sameParent = without[insertAt].parentId == moved.parentId ||
+          without[insertAt - 1].parentId == moved.parentId;
+    }
+    if (!sameParent) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('只能在同一个父分类下调整顺序；跨层级请用「移动到分类」'),
+          ),
+        );
+      }
+      return; // 不写库：避免把 sortOrder 写脏
+    }
+
     if (ref.read(categorySortModeProvider) != kCategorySortManual) {
       await ref
           .read(settingsProvider.notifier)
@@ -467,11 +545,16 @@ class _CategoryPageState extends ConsumerState<CategoryPage> {
         );
       }
     }
-    final List<Category> ordered = List<Category>.from(categories);
-    if (oldIndex < newIndex) newIndex -= 1;
-    final Category moved = ordered.removeAt(oldIndex);
-    ordered.insert(newIndex, moved);
-    await ref.read(categoryRepositoryProvider).reorder(ordered);
+    final List<Category> ordered = List<Category>.from(without)
+      ..insert(insertAt, moved);
+    try {
+      await ref.read(categoryRepositoryProvider).reorder(ordered);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('保存顺序失败：$e')));
+      }
+    }
   }
 }
 
@@ -553,6 +636,8 @@ class _CategoryTile extends ConsumerWidget {
     final Category? result = await showModalBottomSheet<Category>(
       context: context,
       isScrollControlled: true,
+      // 挂根 Navigator：返回键优先关弹层、弹层能盖住底部导航栏。
+      useRootNavigator: true,
       builder: (ctx) => CategoryForm(
         // 同上：完整分类集 + 当前排序顺序。
         allCategories: ref.read(sortedCategoryListProvider),
@@ -561,7 +646,14 @@ class _CategoryTile extends ConsumerWidget {
       ),
     );
     if (result != null) {
-      await ref.read(categoryRepositoryProvider).update(result);
+      try {
+        await ref.read(categoryRepositoryProvider).update(result);
+      } catch (e) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text('保存失败：$e')));
+        }
+      }
     }
   }
 
@@ -570,14 +662,19 @@ class _CategoryTile extends ConsumerWidget {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('删除分类'),
+        // 与批量删除的文案对齐：单条删除同样会把子分类提升为根，
+        // 不说清楚用户会以为子分类跟着一起没了。
         content: Text('确定删除"${category.name}"？该分类下的照片关联会被移除'
-            '（照片本身保留）。'),
+            '（照片本身保留）；它的子分类会提升为根分类。'),
         actions: <Widget>[
           TextButton(
             onPressed: () => Navigator.of(ctx).pop(false),
             child: const Text('取消'),
           ),
           FilledButton(
+            style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(ctx).colorScheme.error,
+                foregroundColor: Theme.of(ctx).colorScheme.onError),
             onPressed: () => Navigator.of(ctx).pop(true),
             child: const Text('删除'),
           ),
@@ -585,7 +682,14 @@ class _CategoryTile extends ConsumerWidget {
       ),
     );
     if (confirm == true && category.id != null) {
-      await ref.read(categoryRepositoryProvider).delete(category.id!);
+      try {
+        await ref.read(categoryRepositoryProvider).delete(category.id!);
+      } catch (e) {
+        if (context.mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(SnackBar(content: Text('删除失败：$e')));
+        }
+      }
     }
   }
 }

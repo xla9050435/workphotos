@@ -17,6 +17,9 @@ extension UsedStatusX on UsedStatus {
   }
 
   /// 从数据库读取的整数值还原为枚举。
+  ///
+  /// 未知值（未来新增状态 / 手工改库 / 损坏的备份）一律按"未用"处理：
+  /// 这里若抛异常，单行脏数据就会让整页照片列表加载失败且无法恢复。
   static UsedStatus fromValue(int value) {
     switch (value) {
       case 0:
@@ -24,7 +27,7 @@ extension UsedStatusX on UsedStatus {
       case 1:
         return UsedStatus.used;
       default:
-        throw ArgumentError('Unknown UsedStatus value: $value');
+        return UsedStatus.unused;
     }
   }
 }

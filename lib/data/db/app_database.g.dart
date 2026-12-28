@@ -90,6 +90,26 @@ class $PhotosTable extends Photos with TableInfo<$PhotosTable, PhotoRow> {
   late final GeneratedColumn<DateTime> shotAt = GeneratedColumn<DateTime>(
       'shot_at', aliasedName, true,
       type: DriftSqlType.dateTime, requiredDuringInsert: false);
+  static const VerificationMeta _volumeIdMeta =
+      const VerificationMeta('volumeId');
+  @override
+  late final GeneratedColumn<int> volumeId = GeneratedColumn<int>(
+      'volume_id', aliasedName, true,
+      type: DriftSqlType.int, requiredDuringInsert: false);
+  static const VerificationMeta _relPathMeta =
+      const VerificationMeta('relPath');
+  @override
+  late final GeneratedColumn<String> relPath = GeneratedColumn<String>(
+      'rel_path', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
+  static const VerificationMeta _relayStateMeta =
+      const VerificationMeta('relayState');
+  @override
+  late final GeneratedColumn<int> relayState = GeneratedColumn<int>(
+      'relay_state', aliasedName, false,
+      type: DriftSqlType.int,
+      requiredDuringInsert: false,
+      defaultValue: const Constant(0));
   static const VerificationMeta _createdAtMeta =
       const VerificationMeta('createdAt');
   @override
@@ -117,6 +137,9 @@ class $PhotosTable extends Photos with TableInfo<$PhotosTable, PhotoRow> {
         width,
         height,
         shotAt,
+        volumeId,
+        relPath,
+        relayState,
         createdAt,
         updatedAt
       ];
@@ -195,6 +218,20 @@ class $PhotosTable extends Photos with TableInfo<$PhotosTable, PhotoRow> {
       context.handle(_shotAtMeta,
           shotAt.isAcceptableOrUnknown(data['shot_at']!, _shotAtMeta));
     }
+    if (data.containsKey('volume_id')) {
+      context.handle(_volumeIdMeta,
+          volumeId.isAcceptableOrUnknown(data['volume_id']!, _volumeIdMeta));
+    }
+    if (data.containsKey('rel_path')) {
+      context.handle(_relPathMeta,
+          relPath.isAcceptableOrUnknown(data['rel_path']!, _relPathMeta));
+    }
+    if (data.containsKey('relay_state')) {
+      context.handle(
+          _relayStateMeta,
+          relayState.isAcceptableOrUnknown(
+              data['relay_state']!, _relayStateMeta));
+    }
     if (data.containsKey('created_at')) {
       context.handle(_createdAtMeta,
           createdAt.isAcceptableOrUnknown(data['created_at']!, _createdAtMeta));
@@ -242,6 +279,12 @@ class $PhotosTable extends Photos with TableInfo<$PhotosTable, PhotoRow> {
           .read(DriftSqlType.int, data['${effectivePrefix}height']),
       shotAt: attachedDatabase.typeMapping
           .read(DriftSqlType.dateTime, data['${effectivePrefix}shot_at']),
+      volumeId: attachedDatabase.typeMapping
+          .read(DriftSqlType.int, data['${effectivePrefix}volume_id']),
+      relPath: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}rel_path']),
+      relayState: attachedDatabase.typeMapping
+          .read(DriftSqlType.int, data['${effectivePrefix}relay_state'])!,
       createdAt: attachedDatabase.typeMapping
           .read(DriftSqlType.dateTime, data['${effectivePrefix}created_at'])!,
       updatedAt: attachedDatabase.typeMapping
@@ -280,6 +323,32 @@ class PhotoRow extends DataClass implements Insertable<PhotoRow> {
   /// 拍摄时间（从 AssetEntity.createDateTime 提取）；未知为 null，
   /// 读取时一律用 COALESCE(shot_at, created_at) 兜底。
   final DateTime? shotAt;
+
+  /// 所属卷的本地 id（对应 `volumes.id`）。null 表示**未入藏**。
+  ///
+  /// 手机端为引用式管理，本列恒为 null（手机没有卷的概念）；
+  /// 电脑端入藏后写入。UI 把 null 的照片归入「未入藏」分组，
+  /// 不做任何自动推测（猜错会污染档案）。
+  ///
+  /// 注意：SQLite 的 `ALTER TABLE ADD COLUMN` 不支持外键约束，
+  /// 因此这里只存整数，引用完整性由业务层校验。
+  final int? volumeId;
+
+  /// 相对卷根的路径（`/` 分隔），如 `01 现场勘察/IMG_0001.JPG`。
+  ///
+  /// 与 [volumeId] 配合使用，取代绝对路径：卷被移动/改名/换盘时，
+  /// 只需更新 `volumes.root_path` 一行，全部条目自动恢复有效。
+  final String? relPath;
+
+  /// 交接包导出状态：0=未导出、1=已导出交接包、2=导出中。
+  ///
+  /// **语义提醒**：`1` 的含义是"已把档案关系打包发出"，**不代表电脑已收到**
+  /// （本方案不自建传输协议，没有回执通道）。所以 UI 文案必须写"已导出"，
+  /// 绝不能写"已备份"。
+  ///
+  /// 为什么不复用已有的 `syncState`：那个字段的语义是"云同步"，
+  /// 而云同步已明确不做（决策 D3）；将来若真做云端会与此冲突。
+  final int relayState;
   final DateTime createdAt;
   final DateTime updatedAt;
   const PhotoRow(
@@ -296,6 +365,9 @@ class PhotoRow extends DataClass implements Insertable<PhotoRow> {
       this.width,
       this.height,
       this.shotAt,
+      this.volumeId,
+      this.relPath,
+      required this.relayState,
       required this.createdAt,
       required this.updatedAt});
   @override
@@ -328,6 +400,13 @@ class PhotoRow extends DataClass implements Insertable<PhotoRow> {
     if (!nullToAbsent || shotAt != null) {
       map['shot_at'] = Variable<DateTime>(shotAt);
     }
+    if (!nullToAbsent || volumeId != null) {
+      map['volume_id'] = Variable<int>(volumeId);
+    }
+    if (!nullToAbsent || relPath != null) {
+      map['rel_path'] = Variable<String>(relPath);
+    }
+    map['relay_state'] = Variable<int>(relayState);
     map['created_at'] = Variable<DateTime>(createdAt);
     map['updated_at'] = Variable<DateTime>(updatedAt);
     return map;
@@ -356,6 +435,13 @@ class PhotoRow extends DataClass implements Insertable<PhotoRow> {
           height == null && nullToAbsent ? const Value.absent() : Value(height),
       shotAt:
           shotAt == null && nullToAbsent ? const Value.absent() : Value(shotAt),
+      volumeId: volumeId == null && nullToAbsent
+          ? const Value.absent()
+          : Value(volumeId),
+      relPath: relPath == null && nullToAbsent
+          ? const Value.absent()
+          : Value(relPath),
+      relayState: Value(relayState),
       createdAt: Value(createdAt),
       updatedAt: Value(updatedAt),
     );
@@ -378,6 +464,9 @@ class PhotoRow extends DataClass implements Insertable<PhotoRow> {
       width: serializer.fromJson<int?>(json['width']),
       height: serializer.fromJson<int?>(json['height']),
       shotAt: serializer.fromJson<DateTime?>(json['shotAt']),
+      volumeId: serializer.fromJson<int?>(json['volumeId']),
+      relPath: serializer.fromJson<String?>(json['relPath']),
+      relayState: serializer.fromJson<int>(json['relayState']),
       createdAt: serializer.fromJson<DateTime>(json['createdAt']),
       updatedAt: serializer.fromJson<DateTime>(json['updatedAt']),
     );
@@ -399,6 +488,9 @@ class PhotoRow extends DataClass implements Insertable<PhotoRow> {
       'width': serializer.toJson<int?>(width),
       'height': serializer.toJson<int?>(height),
       'shotAt': serializer.toJson<DateTime?>(shotAt),
+      'volumeId': serializer.toJson<int?>(volumeId),
+      'relPath': serializer.toJson<String?>(relPath),
+      'relayState': serializer.toJson<int>(relayState),
       'createdAt': serializer.toJson<DateTime>(createdAt),
       'updatedAt': serializer.toJson<DateTime>(updatedAt),
     };
@@ -418,6 +510,9 @@ class PhotoRow extends DataClass implements Insertable<PhotoRow> {
           Value<int?> width = const Value.absent(),
           Value<int?> height = const Value.absent(),
           Value<DateTime?> shotAt = const Value.absent(),
+          Value<int?> volumeId = const Value.absent(),
+          Value<String?> relPath = const Value.absent(),
+          int? relayState,
           DateTime? createdAt,
           DateTime? updatedAt}) =>
       PhotoRow(
@@ -434,6 +529,9 @@ class PhotoRow extends DataClass implements Insertable<PhotoRow> {
         width: width.present ? width.value : this.width,
         height: height.present ? height.value : this.height,
         shotAt: shotAt.present ? shotAt.value : this.shotAt,
+        volumeId: volumeId.present ? volumeId.value : this.volumeId,
+        relPath: relPath.present ? relPath.value : this.relPath,
+        relayState: relayState ?? this.relayState,
         createdAt: createdAt ?? this.createdAt,
         updatedAt: updatedAt ?? this.updatedAt,
       );
@@ -459,6 +557,10 @@ class PhotoRow extends DataClass implements Insertable<PhotoRow> {
       width: data.width.present ? data.width.value : this.width,
       height: data.height.present ? data.height.value : this.height,
       shotAt: data.shotAt.present ? data.shotAt.value : this.shotAt,
+      volumeId: data.volumeId.present ? data.volumeId.value : this.volumeId,
+      relPath: data.relPath.present ? data.relPath.value : this.relPath,
+      relayState:
+          data.relayState.present ? data.relayState.value : this.relayState,
       createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
       updatedAt: data.updatedAt.present ? data.updatedAt.value : this.updatedAt,
     );
@@ -480,6 +582,9 @@ class PhotoRow extends DataClass implements Insertable<PhotoRow> {
           ..write('width: $width, ')
           ..write('height: $height, ')
           ..write('shotAt: $shotAt, ')
+          ..write('volumeId: $volumeId, ')
+          ..write('relPath: $relPath, ')
+          ..write('relayState: $relayState, ')
           ..write('createdAt: $createdAt, ')
           ..write('updatedAt: $updatedAt')
           ..write(')'))
@@ -501,6 +606,9 @@ class PhotoRow extends DataClass implements Insertable<PhotoRow> {
       width,
       height,
       shotAt,
+      volumeId,
+      relPath,
+      relayState,
       createdAt,
       updatedAt);
   @override
@@ -520,6 +628,9 @@ class PhotoRow extends DataClass implements Insertable<PhotoRow> {
           other.width == this.width &&
           other.height == this.height &&
           other.shotAt == this.shotAt &&
+          other.volumeId == this.volumeId &&
+          other.relPath == this.relPath &&
+          other.relayState == this.relayState &&
           other.createdAt == this.createdAt &&
           other.updatedAt == this.updatedAt);
 }
@@ -538,6 +649,9 @@ class PhotosCompanion extends UpdateCompanion<PhotoRow> {
   final Value<int?> width;
   final Value<int?> height;
   final Value<DateTime?> shotAt;
+  final Value<int?> volumeId;
+  final Value<String?> relPath;
+  final Value<int> relayState;
   final Value<DateTime> createdAt;
   final Value<DateTime> updatedAt;
   const PhotosCompanion({
@@ -554,6 +668,9 @@ class PhotosCompanion extends UpdateCompanion<PhotoRow> {
     this.width = const Value.absent(),
     this.height = const Value.absent(),
     this.shotAt = const Value.absent(),
+    this.volumeId = const Value.absent(),
+    this.relPath = const Value.absent(),
+    this.relayState = const Value.absent(),
     this.createdAt = const Value.absent(),
     this.updatedAt = const Value.absent(),
   });
@@ -571,6 +688,9 @@ class PhotosCompanion extends UpdateCompanion<PhotoRow> {
     this.width = const Value.absent(),
     this.height = const Value.absent(),
     this.shotAt = const Value.absent(),
+    this.volumeId = const Value.absent(),
+    this.relPath = const Value.absent(),
+    this.relayState = const Value.absent(),
     required DateTime createdAt,
     required DateTime updatedAt,
   })  : mediaRefValue = Value(mediaRefValue),
@@ -591,6 +711,9 @@ class PhotosCompanion extends UpdateCompanion<PhotoRow> {
     Expression<int>? width,
     Expression<int>? height,
     Expression<DateTime>? shotAt,
+    Expression<int>? volumeId,
+    Expression<String>? relPath,
+    Expression<int>? relayState,
     Expression<DateTime>? createdAt,
     Expression<DateTime>? updatedAt,
   }) {
@@ -608,6 +731,9 @@ class PhotosCompanion extends UpdateCompanion<PhotoRow> {
       if (width != null) 'width': width,
       if (height != null) 'height': height,
       if (shotAt != null) 'shot_at': shotAt,
+      if (volumeId != null) 'volume_id': volumeId,
+      if (relPath != null) 'rel_path': relPath,
+      if (relayState != null) 'relay_state': relayState,
       if (createdAt != null) 'created_at': createdAt,
       if (updatedAt != null) 'updated_at': updatedAt,
     });
@@ -627,6 +753,9 @@ class PhotosCompanion extends UpdateCompanion<PhotoRow> {
       Value<int?>? width,
       Value<int?>? height,
       Value<DateTime?>? shotAt,
+      Value<int?>? volumeId,
+      Value<String?>? relPath,
+      Value<int>? relayState,
       Value<DateTime>? createdAt,
       Value<DateTime>? updatedAt}) {
     return PhotosCompanion(
@@ -643,6 +772,9 @@ class PhotosCompanion extends UpdateCompanion<PhotoRow> {
       width: width ?? this.width,
       height: height ?? this.height,
       shotAt: shotAt ?? this.shotAt,
+      volumeId: volumeId ?? this.volumeId,
+      relPath: relPath ?? this.relPath,
+      relayState: relayState ?? this.relayState,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
     );
@@ -690,6 +822,15 @@ class PhotosCompanion extends UpdateCompanion<PhotoRow> {
     if (shotAt.present) {
       map['shot_at'] = Variable<DateTime>(shotAt.value);
     }
+    if (volumeId.present) {
+      map['volume_id'] = Variable<int>(volumeId.value);
+    }
+    if (relPath.present) {
+      map['rel_path'] = Variable<String>(relPath.value);
+    }
+    if (relayState.present) {
+      map['relay_state'] = Variable<int>(relayState.value);
+    }
     if (createdAt.present) {
       map['created_at'] = Variable<DateTime>(createdAt.value);
     }
@@ -715,6 +856,9 @@ class PhotosCompanion extends UpdateCompanion<PhotoRow> {
           ..write('width: $width, ')
           ..write('height: $height, ')
           ..write('shotAt: $shotAt, ')
+          ..write('volumeId: $volumeId, ')
+          ..write('relPath: $relPath, ')
+          ..write('relayState: $relayState, ')
           ..write('createdAt: $createdAt, ')
           ..write('updatedAt: $updatedAt')
           ..write(')'))
@@ -1387,12 +1531,441 @@ class PhotoCategoryCompanion extends UpdateCompanion<PhotoCategoryRow> {
   }
 }
 
+class $VolumesTable extends Volumes with TableInfo<$VolumesTable, VolumeRow> {
+  @override
+  final GeneratedDatabase attachedDatabase;
+  final String? _alias;
+  $VolumesTable(this.attachedDatabase, [this._alias]);
+  static const VerificationMeta _idMeta = const VerificationMeta('id');
+  @override
+  late final GeneratedColumn<int> id = GeneratedColumn<int>(
+      'id', aliasedName, false,
+      hasAutoIncrement: true,
+      type: DriftSqlType.int,
+      requiredDuringInsert: false,
+      defaultConstraints:
+          GeneratedColumn.constraintIsAlways('PRIMARY KEY AUTOINCREMENT'));
+  static const VerificationMeta _volumeIdMeta =
+      const VerificationMeta('volumeId');
+  @override
+  late final GeneratedColumn<String> volumeId = GeneratedColumn<String>(
+      'volume_id', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _nameMeta = const VerificationMeta('name');
+  @override
+  late final GeneratedColumn<String> name = GeneratedColumn<String>(
+      'name', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _rootPathMeta =
+      const VerificationMeta('rootPath');
+  @override
+  late final GeneratedColumn<String> rootPath = GeneratedColumn<String>(
+      'root_path', aliasedName, false,
+      type: DriftSqlType.string, requiredDuringInsert: true);
+  static const VerificationMeta _noteMeta = const VerificationMeta('note');
+  @override
+  late final GeneratedColumn<String> note = GeneratedColumn<String>(
+      'note', aliasedName, true,
+      type: DriftSqlType.string, requiredDuringInsert: false);
+  static const VerificationMeta _statusMeta = const VerificationMeta('status');
+  @override
+  late final GeneratedColumn<int> status = GeneratedColumn<int>(
+      'status', aliasedName, false,
+      type: DriftSqlType.int,
+      requiredDuringInsert: false,
+      defaultValue: const Constant(0));
+  static const VerificationMeta _lastSeenAtMeta =
+      const VerificationMeta('lastSeenAt');
+  @override
+  late final GeneratedColumn<DateTime> lastSeenAt = GeneratedColumn<DateTime>(
+      'last_seen_at', aliasedName, false,
+      type: DriftSqlType.dateTime, requiredDuringInsert: true);
+  static const VerificationMeta _createdAtMeta =
+      const VerificationMeta('createdAt');
+  @override
+  late final GeneratedColumn<DateTime> createdAt = GeneratedColumn<DateTime>(
+      'created_at', aliasedName, false,
+      type: DriftSqlType.dateTime, requiredDuringInsert: true);
+  @override
+  List<GeneratedColumn> get $columns =>
+      [id, volumeId, name, rootPath, note, status, lastSeenAt, createdAt];
+  @override
+  String get aliasedName => _alias ?? actualTableName;
+  @override
+  String get actualTableName => $name;
+  static const String $name = 'volumes';
+  @override
+  VerificationContext validateIntegrity(Insertable<VolumeRow> instance,
+      {bool isInserting = false}) {
+    final context = VerificationContext();
+    final data = instance.toColumns(true);
+    if (data.containsKey('id')) {
+      context.handle(_idMeta, id.isAcceptableOrUnknown(data['id']!, _idMeta));
+    }
+    if (data.containsKey('volume_id')) {
+      context.handle(_volumeIdMeta,
+          volumeId.isAcceptableOrUnknown(data['volume_id']!, _volumeIdMeta));
+    } else if (isInserting) {
+      context.missing(_volumeIdMeta);
+    }
+    if (data.containsKey('name')) {
+      context.handle(
+          _nameMeta, name.isAcceptableOrUnknown(data['name']!, _nameMeta));
+    } else if (isInserting) {
+      context.missing(_nameMeta);
+    }
+    if (data.containsKey('root_path')) {
+      context.handle(_rootPathMeta,
+          rootPath.isAcceptableOrUnknown(data['root_path']!, _rootPathMeta));
+    } else if (isInserting) {
+      context.missing(_rootPathMeta);
+    }
+    if (data.containsKey('note')) {
+      context.handle(
+          _noteMeta, note.isAcceptableOrUnknown(data['note']!, _noteMeta));
+    }
+    if (data.containsKey('status')) {
+      context.handle(_statusMeta,
+          status.isAcceptableOrUnknown(data['status']!, _statusMeta));
+    }
+    if (data.containsKey('last_seen_at')) {
+      context.handle(
+          _lastSeenAtMeta,
+          lastSeenAt.isAcceptableOrUnknown(
+              data['last_seen_at']!, _lastSeenAtMeta));
+    } else if (isInserting) {
+      context.missing(_lastSeenAtMeta);
+    }
+    if (data.containsKey('created_at')) {
+      context.handle(_createdAtMeta,
+          createdAt.isAcceptableOrUnknown(data['created_at']!, _createdAtMeta));
+    } else if (isInserting) {
+      context.missing(_createdAtMeta);
+    }
+    return context;
+  }
+
+  @override
+  Set<GeneratedColumn> get $primaryKey => {id};
+  @override
+  VolumeRow map(Map<String, dynamic> data, {String? tablePrefix}) {
+    final effectivePrefix = tablePrefix != null ? '$tablePrefix.' : '';
+    return VolumeRow(
+      id: attachedDatabase.typeMapping
+          .read(DriftSqlType.int, data['${effectivePrefix}id'])!,
+      volumeId: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}volume_id'])!,
+      name: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}name'])!,
+      rootPath: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}root_path'])!,
+      note: attachedDatabase.typeMapping
+          .read(DriftSqlType.string, data['${effectivePrefix}note']),
+      status: attachedDatabase.typeMapping
+          .read(DriftSqlType.int, data['${effectivePrefix}status'])!,
+      lastSeenAt: attachedDatabase.typeMapping
+          .read(DriftSqlType.dateTime, data['${effectivePrefix}last_seen_at'])!,
+      createdAt: attachedDatabase.typeMapping
+          .read(DriftSqlType.dateTime, data['${effectivePrefix}created_at'])!,
+    );
+  }
+
+  @override
+  $VolumesTable createAlias(String alias) {
+    return $VolumesTable(attachedDatabase, alias);
+  }
+}
+
+class VolumeRow extends DataClass implements Insertable<VolumeRow> {
+  final int id;
+
+  /// 卷的永久身份（UUID），与 `library.json` 里的 `volumeId` 一一对应。
+  ///
+  /// 注意：**不设为 UNIQUE**。用户可能把同一个卷目录复制一份，此时磁盘上
+  /// 会出现两个相同 volumeId 的目录。业务上要能识别"疑似副本"并让用户选择
+  /// （视为同一卷的另一位置 / 另存为新卷），因此允许重复存储并由逻辑层裁决。
+  final String volumeId;
+
+  /// 卷名（默认取文件夹名，可改）。
+  final String name;
+
+  /// 卷根目录的绝对路径。
+  ///
+  /// 这是**本机有效**的信息，不进 manifest（否则卷移动就失效）。
+  final String rootPath;
+
+  /// 卷备注（甲方、对接人等）。
+  final String? note;
+
+  /// 状态：0=正常、1=离线（盘未接入）、2=失联（路径不存在）、3=只读。
+  ///
+  /// 非 0 状态时**禁止任何写入**，UI 需明确提示，不能静默失败。
+  final int status;
+
+  /// 最后成功访问时间（用于排序与"很久没动过的卷"提示）。
+  final DateTime lastSeenAt;
+  final DateTime createdAt;
+  const VolumeRow(
+      {required this.id,
+      required this.volumeId,
+      required this.name,
+      required this.rootPath,
+      this.note,
+      required this.status,
+      required this.lastSeenAt,
+      required this.createdAt});
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    map['id'] = Variable<int>(id);
+    map['volume_id'] = Variable<String>(volumeId);
+    map['name'] = Variable<String>(name);
+    map['root_path'] = Variable<String>(rootPath);
+    if (!nullToAbsent || note != null) {
+      map['note'] = Variable<String>(note);
+    }
+    map['status'] = Variable<int>(status);
+    map['last_seen_at'] = Variable<DateTime>(lastSeenAt);
+    map['created_at'] = Variable<DateTime>(createdAt);
+    return map;
+  }
+
+  VolumesCompanion toCompanion(bool nullToAbsent) {
+    return VolumesCompanion(
+      id: Value(id),
+      volumeId: Value(volumeId),
+      name: Value(name),
+      rootPath: Value(rootPath),
+      note: note == null && nullToAbsent ? const Value.absent() : Value(note),
+      status: Value(status),
+      lastSeenAt: Value(lastSeenAt),
+      createdAt: Value(createdAt),
+    );
+  }
+
+  factory VolumeRow.fromJson(Map<String, dynamic> json,
+      {ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return VolumeRow(
+      id: serializer.fromJson<int>(json['id']),
+      volumeId: serializer.fromJson<String>(json['volumeId']),
+      name: serializer.fromJson<String>(json['name']),
+      rootPath: serializer.fromJson<String>(json['rootPath']),
+      note: serializer.fromJson<String?>(json['note']),
+      status: serializer.fromJson<int>(json['status']),
+      lastSeenAt: serializer.fromJson<DateTime>(json['lastSeenAt']),
+      createdAt: serializer.fromJson<DateTime>(json['createdAt']),
+    );
+  }
+  @override
+  Map<String, dynamic> toJson({ValueSerializer? serializer}) {
+    serializer ??= driftRuntimeOptions.defaultSerializer;
+    return <String, dynamic>{
+      'id': serializer.toJson<int>(id),
+      'volumeId': serializer.toJson<String>(volumeId),
+      'name': serializer.toJson<String>(name),
+      'rootPath': serializer.toJson<String>(rootPath),
+      'note': serializer.toJson<String?>(note),
+      'status': serializer.toJson<int>(status),
+      'lastSeenAt': serializer.toJson<DateTime>(lastSeenAt),
+      'createdAt': serializer.toJson<DateTime>(createdAt),
+    };
+  }
+
+  VolumeRow copyWith(
+          {int? id,
+          String? volumeId,
+          String? name,
+          String? rootPath,
+          Value<String?> note = const Value.absent(),
+          int? status,
+          DateTime? lastSeenAt,
+          DateTime? createdAt}) =>
+      VolumeRow(
+        id: id ?? this.id,
+        volumeId: volumeId ?? this.volumeId,
+        name: name ?? this.name,
+        rootPath: rootPath ?? this.rootPath,
+        note: note.present ? note.value : this.note,
+        status: status ?? this.status,
+        lastSeenAt: lastSeenAt ?? this.lastSeenAt,
+        createdAt: createdAt ?? this.createdAt,
+      );
+  VolumeRow copyWithCompanion(VolumesCompanion data) {
+    return VolumeRow(
+      id: data.id.present ? data.id.value : this.id,
+      volumeId: data.volumeId.present ? data.volumeId.value : this.volumeId,
+      name: data.name.present ? data.name.value : this.name,
+      rootPath: data.rootPath.present ? data.rootPath.value : this.rootPath,
+      note: data.note.present ? data.note.value : this.note,
+      status: data.status.present ? data.status.value : this.status,
+      lastSeenAt:
+          data.lastSeenAt.present ? data.lastSeenAt.value : this.lastSeenAt,
+      createdAt: data.createdAt.present ? data.createdAt.value : this.createdAt,
+    );
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('VolumeRow(')
+          ..write('id: $id, ')
+          ..write('volumeId: $volumeId, ')
+          ..write('name: $name, ')
+          ..write('rootPath: $rootPath, ')
+          ..write('note: $note, ')
+          ..write('status: $status, ')
+          ..write('lastSeenAt: $lastSeenAt, ')
+          ..write('createdAt: $createdAt')
+          ..write(')'))
+        .toString();
+  }
+
+  @override
+  int get hashCode => Object.hash(
+      id, volumeId, name, rootPath, note, status, lastSeenAt, createdAt);
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      (other is VolumeRow &&
+          other.id == this.id &&
+          other.volumeId == this.volumeId &&
+          other.name == this.name &&
+          other.rootPath == this.rootPath &&
+          other.note == this.note &&
+          other.status == this.status &&
+          other.lastSeenAt == this.lastSeenAt &&
+          other.createdAt == this.createdAt);
+}
+
+class VolumesCompanion extends UpdateCompanion<VolumeRow> {
+  final Value<int> id;
+  final Value<String> volumeId;
+  final Value<String> name;
+  final Value<String> rootPath;
+  final Value<String?> note;
+  final Value<int> status;
+  final Value<DateTime> lastSeenAt;
+  final Value<DateTime> createdAt;
+  const VolumesCompanion({
+    this.id = const Value.absent(),
+    this.volumeId = const Value.absent(),
+    this.name = const Value.absent(),
+    this.rootPath = const Value.absent(),
+    this.note = const Value.absent(),
+    this.status = const Value.absent(),
+    this.lastSeenAt = const Value.absent(),
+    this.createdAt = const Value.absent(),
+  });
+  VolumesCompanion.insert({
+    this.id = const Value.absent(),
+    required String volumeId,
+    required String name,
+    required String rootPath,
+    this.note = const Value.absent(),
+    this.status = const Value.absent(),
+    required DateTime lastSeenAt,
+    required DateTime createdAt,
+  })  : volumeId = Value(volumeId),
+        name = Value(name),
+        rootPath = Value(rootPath),
+        lastSeenAt = Value(lastSeenAt),
+        createdAt = Value(createdAt);
+  static Insertable<VolumeRow> custom({
+    Expression<int>? id,
+    Expression<String>? volumeId,
+    Expression<String>? name,
+    Expression<String>? rootPath,
+    Expression<String>? note,
+    Expression<int>? status,
+    Expression<DateTime>? lastSeenAt,
+    Expression<DateTime>? createdAt,
+  }) {
+    return RawValuesInsertable({
+      if (id != null) 'id': id,
+      if (volumeId != null) 'volume_id': volumeId,
+      if (name != null) 'name': name,
+      if (rootPath != null) 'root_path': rootPath,
+      if (note != null) 'note': note,
+      if (status != null) 'status': status,
+      if (lastSeenAt != null) 'last_seen_at': lastSeenAt,
+      if (createdAt != null) 'created_at': createdAt,
+    });
+  }
+
+  VolumesCompanion copyWith(
+      {Value<int>? id,
+      Value<String>? volumeId,
+      Value<String>? name,
+      Value<String>? rootPath,
+      Value<String?>? note,
+      Value<int>? status,
+      Value<DateTime>? lastSeenAt,
+      Value<DateTime>? createdAt}) {
+    return VolumesCompanion(
+      id: id ?? this.id,
+      volumeId: volumeId ?? this.volumeId,
+      name: name ?? this.name,
+      rootPath: rootPath ?? this.rootPath,
+      note: note ?? this.note,
+      status: status ?? this.status,
+      lastSeenAt: lastSeenAt ?? this.lastSeenAt,
+      createdAt: createdAt ?? this.createdAt,
+    );
+  }
+
+  @override
+  Map<String, Expression> toColumns(bool nullToAbsent) {
+    final map = <String, Expression>{};
+    if (id.present) {
+      map['id'] = Variable<int>(id.value);
+    }
+    if (volumeId.present) {
+      map['volume_id'] = Variable<String>(volumeId.value);
+    }
+    if (name.present) {
+      map['name'] = Variable<String>(name.value);
+    }
+    if (rootPath.present) {
+      map['root_path'] = Variable<String>(rootPath.value);
+    }
+    if (note.present) {
+      map['note'] = Variable<String>(note.value);
+    }
+    if (status.present) {
+      map['status'] = Variable<int>(status.value);
+    }
+    if (lastSeenAt.present) {
+      map['last_seen_at'] = Variable<DateTime>(lastSeenAt.value);
+    }
+    if (createdAt.present) {
+      map['created_at'] = Variable<DateTime>(createdAt.value);
+    }
+    return map;
+  }
+
+  @override
+  String toString() {
+    return (StringBuffer('VolumesCompanion(')
+          ..write('id: $id, ')
+          ..write('volumeId: $volumeId, ')
+          ..write('name: $name, ')
+          ..write('rootPath: $rootPath, ')
+          ..write('note: $note, ')
+          ..write('status: $status, ')
+          ..write('lastSeenAt: $lastSeenAt, ')
+          ..write('createdAt: $createdAt')
+          ..write(')'))
+        .toString();
+  }
+}
+
 abstract class _$AppDatabase extends GeneratedDatabase {
   _$AppDatabase(QueryExecutor e) : super(e);
   $AppDatabaseManager get managers => $AppDatabaseManager(this);
   late final $PhotosTable photos = $PhotosTable(this);
   late final $CategoriesTable categories = $CategoriesTable(this);
   late final $PhotoCategoryTable photoCategory = $PhotoCategoryTable(this);
+  late final $VolumesTable volumes = $VolumesTable(this);
   late final Index idxPhotosCreatedAt = Index('idx_photos_created_at',
       'CREATE INDEX idx_photos_created_at ON photos (created_at)');
   late final Index idxPhotosShotAt = Index('idx_photos_shot_at',
@@ -1401,6 +1974,8 @@ abstract class _$AppDatabase extends GeneratedDatabase {
       'CREATE INDEX idx_pc_category ON photo_category (category_id)');
   late final Index idxPcPhoto = Index(
       'idx_pc_photo', 'CREATE INDEX idx_pc_photo ON photo_category (photo_id)');
+  late final Index idxVolumesExtId = Index('idx_volumes_ext_id',
+      'CREATE INDEX idx_volumes_ext_id ON volumes (volume_id)');
   late final PhotoDao photoDao = PhotoDao(this as AppDatabase);
   late final CategoryDao categoryDao = CategoryDao(this as AppDatabase);
   late final PhotoCategoryDao photoCategoryDao =
@@ -1413,10 +1988,12 @@ abstract class _$AppDatabase extends GeneratedDatabase {
         photos,
         categories,
         photoCategory,
+        volumes,
         idxPhotosCreatedAt,
         idxPhotosShotAt,
         idxPcCategory,
-        idxPcPhoto
+        idxPcPhoto,
+        idxVolumesExtId
       ];
 }
 
@@ -1434,6 +2011,9 @@ typedef $$PhotosTableCreateCompanionBuilder = PhotosCompanion Function({
   Value<int?> width,
   Value<int?> height,
   Value<DateTime?> shotAt,
+  Value<int?> volumeId,
+  Value<String?> relPath,
+  Value<int> relayState,
   required DateTime createdAt,
   required DateTime updatedAt,
 });
@@ -1451,6 +2031,9 @@ typedef $$PhotosTableUpdateCompanionBuilder = PhotosCompanion Function({
   Value<int?> width,
   Value<int?> height,
   Value<DateTime?> shotAt,
+  Value<int?> volumeId,
+  Value<String?> relPath,
+  Value<int> relayState,
   Value<DateTime> createdAt,
   Value<DateTime> updatedAt,
 });
@@ -1502,6 +2085,15 @@ class $$PhotosTableFilterComposer
 
   ColumnFilters<DateTime> get shotAt => $composableBuilder(
       column: $table.shotAt, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<int> get volumeId => $composableBuilder(
+      column: $table.volumeId, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get relPath => $composableBuilder(
+      column: $table.relPath, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<int> get relayState => $composableBuilder(
+      column: $table.relayState, builder: (column) => ColumnFilters(column));
 
   ColumnFilters<DateTime> get createdAt => $composableBuilder(
       column: $table.createdAt, builder: (column) => ColumnFilters(column));
@@ -1560,6 +2152,15 @@ class $$PhotosTableOrderingComposer
   ColumnOrderings<DateTime> get shotAt => $composableBuilder(
       column: $table.shotAt, builder: (column) => ColumnOrderings(column));
 
+  ColumnOrderings<int> get volumeId => $composableBuilder(
+      column: $table.volumeId, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get relPath => $composableBuilder(
+      column: $table.relPath, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<int> get relayState => $composableBuilder(
+      column: $table.relayState, builder: (column) => ColumnOrderings(column));
+
   ColumnOrderings<DateTime> get createdAt => $composableBuilder(
       column: $table.createdAt, builder: (column) => ColumnOrderings(column));
 
@@ -1615,6 +2216,15 @@ class $$PhotosTableAnnotationComposer
   GeneratedColumn<DateTime> get shotAt =>
       $composableBuilder(column: $table.shotAt, builder: (column) => column);
 
+  GeneratedColumn<int> get volumeId =>
+      $composableBuilder(column: $table.volumeId, builder: (column) => column);
+
+  GeneratedColumn<String> get relPath =>
+      $composableBuilder(column: $table.relPath, builder: (column) => column);
+
+  GeneratedColumn<int> get relayState => $composableBuilder(
+      column: $table.relayState, builder: (column) => column);
+
   GeneratedColumn<DateTime> get createdAt =>
       $composableBuilder(column: $table.createdAt, builder: (column) => column);
 
@@ -1658,6 +2268,9 @@ class $$PhotosTableTableManager extends RootTableManager<
             Value<int?> width = const Value.absent(),
             Value<int?> height = const Value.absent(),
             Value<DateTime?> shotAt = const Value.absent(),
+            Value<int?> volumeId = const Value.absent(),
+            Value<String?> relPath = const Value.absent(),
+            Value<int> relayState = const Value.absent(),
             Value<DateTime> createdAt = const Value.absent(),
             Value<DateTime> updatedAt = const Value.absent(),
           }) =>
@@ -1675,6 +2288,9 @@ class $$PhotosTableTableManager extends RootTableManager<
             width: width,
             height: height,
             shotAt: shotAt,
+            volumeId: volumeId,
+            relPath: relPath,
+            relayState: relayState,
             createdAt: createdAt,
             updatedAt: updatedAt,
           ),
@@ -1692,6 +2308,9 @@ class $$PhotosTableTableManager extends RootTableManager<
             Value<int?> width = const Value.absent(),
             Value<int?> height = const Value.absent(),
             Value<DateTime?> shotAt = const Value.absent(),
+            Value<int?> volumeId = const Value.absent(),
+            Value<String?> relPath = const Value.absent(),
+            Value<int> relayState = const Value.absent(),
             required DateTime createdAt,
             required DateTime updatedAt,
           }) =>
@@ -1709,6 +2328,9 @@ class $$PhotosTableTableManager extends RootTableManager<
             width: width,
             height: height,
             shotAt: shotAt,
+            volumeId: volumeId,
+            relPath: relPath,
+            relayState: relayState,
             createdAt: createdAt,
             updatedAt: updatedAt,
           ),
@@ -2092,6 +2714,214 @@ typedef $$PhotoCategoryTableProcessedTableManager = ProcessedTableManager<
     ),
     PhotoCategoryRow,
     PrefetchHooks Function()>;
+typedef $$VolumesTableCreateCompanionBuilder = VolumesCompanion Function({
+  Value<int> id,
+  required String volumeId,
+  required String name,
+  required String rootPath,
+  Value<String?> note,
+  Value<int> status,
+  required DateTime lastSeenAt,
+  required DateTime createdAt,
+});
+typedef $$VolumesTableUpdateCompanionBuilder = VolumesCompanion Function({
+  Value<int> id,
+  Value<String> volumeId,
+  Value<String> name,
+  Value<String> rootPath,
+  Value<String?> note,
+  Value<int> status,
+  Value<DateTime> lastSeenAt,
+  Value<DateTime> createdAt,
+});
+
+class $$VolumesTableFilterComposer
+    extends Composer<_$AppDatabase, $VolumesTable> {
+  $$VolumesTableFilterComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnFilters<int> get id => $composableBuilder(
+      column: $table.id, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get volumeId => $composableBuilder(
+      column: $table.volumeId, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get name => $composableBuilder(
+      column: $table.name, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get rootPath => $composableBuilder(
+      column: $table.rootPath, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<String> get note => $composableBuilder(
+      column: $table.note, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<int> get status => $composableBuilder(
+      column: $table.status, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<DateTime> get lastSeenAt => $composableBuilder(
+      column: $table.lastSeenAt, builder: (column) => ColumnFilters(column));
+
+  ColumnFilters<DateTime> get createdAt => $composableBuilder(
+      column: $table.createdAt, builder: (column) => ColumnFilters(column));
+}
+
+class $$VolumesTableOrderingComposer
+    extends Composer<_$AppDatabase, $VolumesTable> {
+  $$VolumesTableOrderingComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  ColumnOrderings<int> get id => $composableBuilder(
+      column: $table.id, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get volumeId => $composableBuilder(
+      column: $table.volumeId, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get name => $composableBuilder(
+      column: $table.name, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get rootPath => $composableBuilder(
+      column: $table.rootPath, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<String> get note => $composableBuilder(
+      column: $table.note, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<int> get status => $composableBuilder(
+      column: $table.status, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<DateTime> get lastSeenAt => $composableBuilder(
+      column: $table.lastSeenAt, builder: (column) => ColumnOrderings(column));
+
+  ColumnOrderings<DateTime> get createdAt => $composableBuilder(
+      column: $table.createdAt, builder: (column) => ColumnOrderings(column));
+}
+
+class $$VolumesTableAnnotationComposer
+    extends Composer<_$AppDatabase, $VolumesTable> {
+  $$VolumesTableAnnotationComposer({
+    required super.$db,
+    required super.$table,
+    super.joinBuilder,
+    super.$addJoinBuilderToRootComposer,
+    super.$removeJoinBuilderFromRootComposer,
+  });
+  GeneratedColumn<int> get id =>
+      $composableBuilder(column: $table.id, builder: (column) => column);
+
+  GeneratedColumn<String> get volumeId =>
+      $composableBuilder(column: $table.volumeId, builder: (column) => column);
+
+  GeneratedColumn<String> get name =>
+      $composableBuilder(column: $table.name, builder: (column) => column);
+
+  GeneratedColumn<String> get rootPath =>
+      $composableBuilder(column: $table.rootPath, builder: (column) => column);
+
+  GeneratedColumn<String> get note =>
+      $composableBuilder(column: $table.note, builder: (column) => column);
+
+  GeneratedColumn<int> get status =>
+      $composableBuilder(column: $table.status, builder: (column) => column);
+
+  GeneratedColumn<DateTime> get lastSeenAt => $composableBuilder(
+      column: $table.lastSeenAt, builder: (column) => column);
+
+  GeneratedColumn<DateTime> get createdAt =>
+      $composableBuilder(column: $table.createdAt, builder: (column) => column);
+}
+
+class $$VolumesTableTableManager extends RootTableManager<
+    _$AppDatabase,
+    $VolumesTable,
+    VolumeRow,
+    $$VolumesTableFilterComposer,
+    $$VolumesTableOrderingComposer,
+    $$VolumesTableAnnotationComposer,
+    $$VolumesTableCreateCompanionBuilder,
+    $$VolumesTableUpdateCompanionBuilder,
+    (VolumeRow, BaseReferences<_$AppDatabase, $VolumesTable, VolumeRow>),
+    VolumeRow,
+    PrefetchHooks Function()> {
+  $$VolumesTableTableManager(_$AppDatabase db, $VolumesTable table)
+      : super(TableManagerState(
+          db: db,
+          table: table,
+          createFilteringComposer: () =>
+              $$VolumesTableFilterComposer($db: db, $table: table),
+          createOrderingComposer: () =>
+              $$VolumesTableOrderingComposer($db: db, $table: table),
+          createComputedFieldComposer: () =>
+              $$VolumesTableAnnotationComposer($db: db, $table: table),
+          updateCompanionCallback: ({
+            Value<int> id = const Value.absent(),
+            Value<String> volumeId = const Value.absent(),
+            Value<String> name = const Value.absent(),
+            Value<String> rootPath = const Value.absent(),
+            Value<String?> note = const Value.absent(),
+            Value<int> status = const Value.absent(),
+            Value<DateTime> lastSeenAt = const Value.absent(),
+            Value<DateTime> createdAt = const Value.absent(),
+          }) =>
+              VolumesCompanion(
+            id: id,
+            volumeId: volumeId,
+            name: name,
+            rootPath: rootPath,
+            note: note,
+            status: status,
+            lastSeenAt: lastSeenAt,
+            createdAt: createdAt,
+          ),
+          createCompanionCallback: ({
+            Value<int> id = const Value.absent(),
+            required String volumeId,
+            required String name,
+            required String rootPath,
+            Value<String?> note = const Value.absent(),
+            Value<int> status = const Value.absent(),
+            required DateTime lastSeenAt,
+            required DateTime createdAt,
+          }) =>
+              VolumesCompanion.insert(
+            id: id,
+            volumeId: volumeId,
+            name: name,
+            rootPath: rootPath,
+            note: note,
+            status: status,
+            lastSeenAt: lastSeenAt,
+            createdAt: createdAt,
+          ),
+          withReferenceMapper: (p0) => p0
+              .map((e) => (
+                    e.readTable<$VolumesTable, VolumeRow>(table),
+                    BaseReferences<_$AppDatabase, $VolumesTable, VolumeRow>(
+                        db, table, e)
+                  ))
+              .toList(),
+          prefetchHooksCallback: null,
+        ));
+}
+
+typedef $$VolumesTableProcessedTableManager = ProcessedTableManager<
+    _$AppDatabase,
+    $VolumesTable,
+    VolumeRow,
+    $$VolumesTableFilterComposer,
+    $$VolumesTableOrderingComposer,
+    $$VolumesTableAnnotationComposer,
+    $$VolumesTableCreateCompanionBuilder,
+    $$VolumesTableUpdateCompanionBuilder,
+    (VolumeRow, BaseReferences<_$AppDatabase, $VolumesTable, VolumeRow>),
+    VolumeRow,
+    PrefetchHooks Function()>;
 
 class $AppDatabaseManager {
   final _$AppDatabase _db;
@@ -2102,4 +2932,6 @@ class $AppDatabaseManager {
       $$CategoriesTableTableManager(_db, _db.categories);
   $$PhotoCategoryTableTableManager get photoCategory =>
       $$PhotoCategoryTableTableManager(_db, _db.photoCategory);
+  $$VolumesTableTableManager get volumes =>
+      $$VolumesTableTableManager(_db, _db.volumes);
 }

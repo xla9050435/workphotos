@@ -17,26 +17,29 @@ class CategoryDao extends DatabaseAccessor<AppDatabase>
       into(categories).insert(companion);
 
   /// 查询全部分类，按 [Categories.sortOrder] 升序排列。
+  ///
+  /// 排序必须带 [Categories.id] 兜底：`sortOrder` 允许重复（批量导入、
+  /// 手写备份恢复、两次同时新建都会撞上同一个值），SQLite 对相等键的返回
+  /// 顺序**不保证稳定**，同一批数据两次查询可能给出不同顺序。用户看到的是
+  /// 分类列表在自己的操作之间莫名其妙地换位。加 id 后顺序完全确定。
   Future<List<CategoryRow>> getAll() =>
-      (select(categories)
-            ..orderBy([
-              (Categories c) => OrderingTerm(
-                    expression: c.sortOrder,
-                    mode: OrderingMode.asc,
-                  )
-            ]))
-          .get();
+      (select(categories)..orderBy(_order)).get();
 
   /// 流式观察全部分类，按 [Categories.sortOrder] 升序排列。
   Stream<List<CategoryRow>> watchAll() =>
-      (select(categories)
-            ..orderBy([
-              (Categories c) => OrderingTerm(
-                    expression: c.sortOrder,
-                    mode: OrderingMode.asc,
-                  )
-            ]))
-          .watch();
+      (select(categories)..orderBy(_order)).watch();
+
+  /// 列表统一排序规则：sortOrder 升序 → id 升序（稳定兜底）。
+  ///
+  /// 每次调用返回新列表：drift 的 `orderBy` 会持有传入的列表，共享同一个
+  /// 实例容易被后续调用意外修改。
+  List<OrderClauseGenerator<$CategoriesTable>> get _order =>
+      <OrderClauseGenerator<$CategoriesTable>>[
+        (Categories c) =>
+            OrderingTerm(expression: c.sortOrder, mode: OrderingMode.asc),
+        (Categories c) =>
+            OrderingTerm(expression: c.id, mode: OrderingMode.asc),
+      ];
 
   /// 更新分类（仅写入传入的字段）。
   Future<int> updateCategory(CategoriesCompanion companion) =>
@@ -80,7 +83,8 @@ class CategoryDao extends DatabaseAccessor<AppDatabase>
                       expression: c.sortOrder,
                       mode: OrderingMode.desc,
                     )
-              ]))
+              ])
+              ..limit(1))
             .get();
     if (rows.isEmpty) return -1;
     return rows.first.sortOrder;

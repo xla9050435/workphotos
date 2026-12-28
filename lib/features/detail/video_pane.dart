@@ -37,7 +37,7 @@ class VideoPane extends StatefulWidget {
   State<VideoPane> createState() => _VideoPaneState();
 }
 
-class _VideoPaneState extends State<VideoPane> {
+class _VideoPaneState extends State<VideoPane> with WidgetsBindingObserver {
   VideoPlayerController? _controller;
   File? _file;
   bool _initializing = true;
@@ -53,7 +53,22 @@ class _VideoPaneState extends State<VideoPane> {
   @override
   void initState() {
     super.initState();
+    // 监听前后台：切后台/锁屏时必须暂停，否则声音会在用户看不到画面的
+    // 情况下继续播（打电话、锁屏、切到别的 App 都会触发）。
+    WidgetsBinding.instance.addObserver(this);
     _init();
+  }
+
+  /// 前后台切换：离开前台就暂停。
+  ///
+  /// 回来时**不自动续播**：用户可能只是切出去看了一眼消息，突然出声比
+  /// 「停在那里等他自己点播放」更糟。也不改 `_playing` 之外的任何状态，
+  /// 进度条停在原处，用户点一下就能接着看。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) return;
+    final VideoPlayerController? c = _controller;
+    if (c != null && c.value.isPlaying) c.pause();
   }
 
   Future<void> _init() async {
@@ -100,6 +115,7 @@ class _VideoPaneState extends State<VideoPane> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     final VideoPlayerController? c = _controller;
     if (c != null) {
       c.removeListener(_onUpdate);

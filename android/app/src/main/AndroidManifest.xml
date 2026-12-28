@@ -72,6 +72,8 @@
     <!-- 检查更新需要访问 GitHub API（release 构建必须显式声明；debug 由 Flutter 注入）。 -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <!-- 视频引用式导入（RequestType.common 含视频；Android 13+ 必须单独声明） -->
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
     <!-- 相机快捷入口：在 Android 9 及以下（API <= 28）向公共 DCIM/WorkPhotos/
          创建/写入输出文件需要 WRITE_EXTERNAL_STORAGE。API 29 起改用 scoped

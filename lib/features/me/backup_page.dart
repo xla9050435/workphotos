@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:cross_file/cross_file.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:share_plus/share_plus.dart';
@@ -116,6 +115,7 @@ class _BackupPageState extends ConsumerState<BackupPage> {
   }
 
   Future<void> _delete(File file) async {
+    if (_busy) return; // 已有导出/恢复/删除在跑：避免并发操作同一个备份目录
     final bool? confirm = await showDialog<bool>(
       context: context,
       builder: (BuildContext ctx) => AlertDialog(
@@ -135,10 +135,21 @@ class _BackupPageState extends ConsumerState<BackupPage> {
         ],
       ),
     );
-    if (confirm != true) return;
-    await _service.deleteBackup(file);
-    _snack('已删除');
-    await _refresh();
+    if (confirm != true || !mounted) return;
+    // 删文件会失败：文件被别的进程占用、存储被卸载、权限被撤。原实现没有
+    // try/catch，异常会直接冒到 Flutter 错误处理（红屏 / 只在日志里），
+    // 用户看到的是"点了删除什么都没发生"，列表里那份备份还在。
+    setState(() => _busy = true);
+    try {
+      await _service.deleteBackup(file);
+      if (!mounted) return;
+      _snack('已删除');
+      await _refresh();
+    } catch (e) {
+      if (mounted) _snack('删除失败：$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   static String _fileName(File file) => file.uri.pathSegments.last;

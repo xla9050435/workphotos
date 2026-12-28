@@ -24,11 +24,16 @@ import 'package:work_photos/providers/photo_provider.dart';
 class AssignCategorySheet extends ConsumerStatefulWidget {
   final List<int> photoIds;
 
-  const AssignCategorySheet._({super.key, required this.photoIds});
+  const AssignCategorySheet._({required this.photoIds});
 
   /// 拉起底部弹层。
-  static Future<void> show(BuildContext context, List<int> photoIds) {
-    return showModalBottomSheet<void>(
+  ///
+  /// 返回 true 表示用户点了「完成」**且**本次确实改动过分类归属。
+  /// 调用方据此决定是否收起多选：归入分类是一次性动作，做完就该退出多选
+  /// 回到浏览态；而分享这类「处理完还想继续挑」的动作保持选中不动。
+  /// 未改动（直接点完成、或下滑/点遮罩关闭）返回 false。
+  static Future<bool> show(BuildContext context, List<int> photoIds) async {
+    final bool? changed = await showModalBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
       // 挂在根 Navigator 上：返回键拦截（BackButtonListener）只对根 Navigator
@@ -37,6 +42,7 @@ class AssignCategorySheet extends ConsumerStatefulWidget {
       useRootNavigator: true,
       builder: (ctx) => AssignCategorySheet._(photoIds: photoIds),
     );
+    return changed ?? false;
   }
 
   @override
@@ -47,6 +53,12 @@ class AssignCategorySheet extends ConsumerStatefulWidget {
 class _AssignCategorySheetState extends ConsumerState<AssignCategorySheet> {
   final Set<int> _assigned = <int>{};
   bool _loaded = false;
+
+  /// 本次会话是否真的改动过归属。
+  ///
+  /// 「完成」按钮据此决定返回值：改过 → true（调用方退出多选）；
+  /// 只是打开看了一眼就关 → false（不该因为一次空操作丢掉用户的选中）。
+  bool _changed = false;
 
   /// 写库进行中守卫：串行写库期间忽略后续点击，防止快速连点触发重复
   /// assign / 并发写（同一分类被重复归入、或父子级联半途被打断）。
@@ -60,14 +72,25 @@ class _AssignCategorySheetState extends ConsumerState<AssignCategorySheet> {
 
   /// 以首张照片的当前分类归属初始化勾选态。
   Future<void> _initAssigned() async {
-    if (widget.photoIds.isEmpty) return;
-    final repo = ref.read(photoRepositoryProvider);
-    final List<int> ids = await repo.categoriesOfPhoto(widget.photoIds.first);
-    if (mounted) {
+    if (widget.photoIds.isEmpty) {
+      // 空输入也必须落 _loaded，否则面板永远停在转圈态。
+      if (mounted) setState(() => _loaded = true);
+      return;
+    }
+    try {
+      final repo = ref.read(photoRepositoryProvider);
+      final List<int> ids =
+          await repo.categoriesOfPhoto(widget.photoIds.first);
+      if (!mounted) return;
       setState(() {
         _assigned.addAll(ids);
         _loaded = true;
       });
+    } catch (_) {
+      // 读库失败时不能把面板卡在 loading：转圈没有超时、没有重试入口，
+      // 用户只能下滑关掉。这里直接以「暂无归属」进入可用状态——勾选仍然
+      // 能正常写入，只是初始显示不完整，比永久转圈好。
+      if (mounted) setState(() => _loaded = true);
     }
   }
 
@@ -94,12 +117,27 @@ class _AssignCategorySheetState extends ConsumerState<AssignCategorySheet> {
       targets.addAll(categoryAncestorIds(flatAll, cid));
     }
 
+    bool ok = false;
     try {
       await _writeTargets(targets, assign: willAssign);
+      // 写成功才算「改动过」：写库抛异常时不该让调用方误以为分类已完成
+      // 而退出多选。
+      ok = true;
+      _changed = true;
+    } catch (e) {
+      // 写库失败必须显式告知：面板不会自己关，用户可能以为只是没点上。
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(SnackBar(content: Text('分类操作失败：$e')));
+      }
     } finally {
       // 必须同步更新 _assigned，否则勾选态不刷新。
+      //
+      // 但**只在写成功时**更新：写库失败却把勾打上，会造成「界面上已归入、
+      // 实际库里没有」的假象，用户关掉面板后发现问题却无从判断是哪一步错。
       if (mounted) {
         setState(() {
+          if (!ok) return; // 失败：保持原勾选态，与库内状态一致
           if (willAssign) {
             _assigned.addAll(targets);
           } else {
@@ -176,6 +214,7 @@ class _AssignCategorySheetState extends ConsumerState<AssignCategorySheet> {
         ...categoryAncestorIds(<Category>[...flatAll, withId], newId),
       ];
       await _writeTargets(targets, assign: true);
+      _changed = true;
       // 勾选态立刻生效（分类流刷新后，新建项就是勾着的）。
       if (mounted) setState(() => _assigned.addAll(targets));
     } finally {
@@ -254,7 +293,9 @@ class _AssignCategorySheetState extends ConsumerState<AssignCategorySheet> {
                     ),
             const SizedBox(height: 8),
             FilledButton(
-              onPressed: () => Navigator.of(context).pop(),
+              // 回传「本次是否改动过」：改过 → 调用方退出多选；
+              // 只是打开看了看就点完成 → 不该丢掉用户已有的选中。
+              onPressed: () => Navigator.of(context).pop(_changed),
               child: const Text('完成'),
             ),
           ],

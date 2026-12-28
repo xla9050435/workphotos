@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
 import 'package:work_photos/core/utils/file_helper.dart';
@@ -28,6 +30,7 @@ class ExportService {
     List<Photo> photos,
     ExportFormat format, {
     void Function(int skipped)? onSkip,
+    void Function(int done, int total)? onProgress,
   }) async {
     if (format == ExportFormat.pdf &&
         photos.every((Photo p) => p.isVideo)) {
@@ -38,10 +41,18 @@ class ExportService {
     onSkip?.call(skipped);
     final Directory tmp = await FileHelper.getTempDir();
     final File packed = format == ExportFormat.pdf
-        ? await PdfPacker.build(photos, tmp)
-        : await ZipPacker.build(photos, tmp);
+        ? await PdfPacker.build(photos, tmp, onProgress: onProgress)
+        : await ZipPacker.build(photos, tmp, onProgress: onProgress);
 
-    // 2) 尝试落到公共下载目录（用户在文件管理器里最容易找到）。
+    // 2) 落到公共下载目录。Android 10+ 只能经 MediaStore（原生通道）写：
+    //    scoped storage 下用 File API 直接写 /storage/emulated/0/Download 必然
+    //    失败，旧实现因此在本机永远命中"降级"分支，用户导出后根本找不到文件。
+    final String? savedPath = await _saveToDownload(packed);
+    if (savedPath != null) {
+      return (file: File(savedPath), inPublicDownload: true, skipped: skipped);
+    }
+
+    // 2b) 原生通道不可用（老系统 / 通道异常）时的兜底：直接 File 拷贝。
     final Directory download = Directory('/storage/emulated/0/Download');
     if (await _canWrite(download)) {
       final File target = File(p.join(
@@ -60,6 +71,30 @@ class ExportService {
         File(p.join(docs.path, p.basename(packed.path)));
     await packed.copy(target.path);
     return (file: target, inPublicDownload: false, skipped: skipped);
+  }
+
+  static const MethodChannel _downloadChannel =
+      MethodChannel('work_photos/download');
+
+  /// 经原生 MediaStore 把 [packed] 写进公共下载目录，返回落盘绝对路径。
+  ///
+  /// 失败（未实现 / 权限 / 磁盘满）返回 null，由调用方降级处理。
+  static Future<String?> _saveToDownload(File packed) async {
+    try {
+      final String ext = p.extension(packed.path).toLowerCase();
+      final String mime = ext == '.pdf' ? 'application/pdf' : 'application/zip';
+      return await _downloadChannel.invokeMethod<String>(
+        'saveToDownload',
+        <String, dynamic>{
+          'path': packed.path,
+          'name': p.basename(packed.path),
+          'mime': mime,
+        },
+      );
+    } catch (e) {
+      debugPrint('ExportService: MediaStore 落盘失败，降级 File 拷贝: $e');
+      return null;
+    }
   }
 
   static Future<bool> _canWrite(Directory dir) async {

@@ -84,5 +84,12 @@ Future<void> showUpdateDialog(BuildContext context, UpdateInfo info) async {
 }
 
 /// 更新说明过长时截断（避免超长文本撑爆弹窗）。
-String _truncate(String s, int max) =>
-    s.length <= max ? s : '${s.substring(0, max)}…';
+String _truncate(String s, int max) {
+  if (s.length <= max) return s;
+  int end = max;
+  // 截断点若落在一个 UTF-16 高代理项上（emoji 等），回退一个 code unit，
+  // 否则会切出半个代理对，渲染成乱码方块。
+  final int cu = s.codeUnitAt(end - 1);
+  if (cu >= 0xD800 && cu <= 0xDBFF) end -= 1;
+  return '${s.substring(0, end)}…';
+}

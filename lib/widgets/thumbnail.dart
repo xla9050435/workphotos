@@ -2,10 +2,12 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:photo_manager/photo_manager.dart' as pm;
 
 import 'package:work_photos/core/utils/media_ref.dart';
 import 'package:work_photos/data/models/photo.dart';
+import 'package:work_photos/services/media_availability.dart';
 
 /// 缩略图内存缓存（T4.1 / R6）。
 ///
@@ -66,14 +68,21 @@ class _ThumbnailImage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Semantics(
-      label: '照片缩略图',
-      image: true,
-      child: bytes != null
-          ? Image.memory(bytes!, fit: BoxFit.cover)
-          : Image.file(file!, fit: BoxFit.cover,
-              // 解码降采样：解码宽度不超过展示尺寸，避免整图进内存。
-              cacheWidth: (size * 2).toInt()),
+    // RepaintBoundary：网格滚动时外层重建不会连带重绘已解码的位图；
+    // filterQuality.low 让缩放采样更便宜（缩略图本身已按展示尺寸取，肉眼无差）。
+    return RepaintBoundary(
+      child: Semantics(
+        label: '照片缩略图',
+        image: true,
+        child: bytes != null
+            ? Image.memory(bytes!,
+                fit: BoxFit.cover, filterQuality: FilterQuality.low)
+            : Image.file(file!,
+                fit: BoxFit.cover,
+                // 解码降采样：解码宽度不超过展示尺寸，避免整图进内存。
+                cacheWidth: (size * 2).toInt(),
+                filterQuality: FilterQuality.low),
+      ),
     );
   }
 }
@@ -96,6 +105,10 @@ class _ThumbnailState extends State<Thumbnail> {
   Uint8List? _bytes;
   bool _failed = false;
 
+  /// 加载代次（同 [_PhotoThumbnailState._loadToken]）：防止列表复用 Element
+  /// 时旧照片的缩略图后返回、覆盖新照片的图。
+  int _loadToken = 0;
+
   String get _cacheKey => 'a:${widget.entity.id}:${widget.size.toInt()}';
 
   @override
@@ -109,23 +122,41 @@ class _ThumbnailState extends State<Thumbnail> {
     _load();
   }
 
+  @override
+  void didUpdateWidget(Thumbnail oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Element 被复用到另一张照片时（无 key 的列表场景），
+    // 必须重置状态并重新加载，否则会显示上一张的缩略图（串图）。
+    if (oldWidget.entity.id != widget.entity.id ||
+        oldWidget.size != widget.size) {
+      final Uint8List? cached = ThumbnailMemoryCache.get(_cacheKey);
+      setState(() {
+        _bytes = cached;
+        _failed = false;
+      });
+      if (cached == null) _load();
+    }
+  }
+
   Future<void> _load() async {
+    final int token = ++_loadToken;
+    final String key = _cacheKey;
     try {
       final Uint8List? bytes = await widget.entity.thumbnailDataWithSize(
         pm.ThumbnailSize(widget.size.toInt(), widget.size.toInt()),
         quality: 80,
       );
-      if (!mounted) return;
+      if (!mounted || token != _loadToken) return; // 已换资产 / 已卸载
       setState(() {
         if (bytes == null) {
           _failed = true;
         } else {
           _bytes = bytes;
-          ThumbnailMemoryCache.put(_cacheKey, bytes);
+          ThumbnailMemoryCache.put(key, bytes);
         }
       });
     } catch (_) {
-      if (mounted) setState(() => _failed = true);
+      if (mounted && token == _loadToken) setState(() => _failed = true);
     }
   }
 
@@ -158,20 +189,34 @@ class _ThumbnailState extends State<Thumbnail> {
 /// [ThumbnailMemoryCache] 跨页共享）；
 /// path 类型直接以 [Image.file] 展示并降采样解码（T4.1 补齐，
 /// 原先该类型恒为占位图）；解析失败展示占位图，不影响角标逻辑。
-class PhotoThumbnail extends StatefulWidget {
+///
+/// 额外职责：一旦**确定**源文件不存在（uri 取不到实体 / 路径文件不存在），
+/// 顺手向 [mediaAvailabilityProvider] 上报，相册页据此把这张照片从列表里
+/// 摘掉——用户要的是「文件没了的照片不显示」，而不是一排破图占位块。
+/// 注意只在「文件不存在」时上报：`thumbnailDataWithSize` 返回 null（解码
+/// 失败等）属于渲染问题，不能据此判定文件丢了。
+class PhotoThumbnail extends ConsumerStatefulWidget {
   final Photo photo;
   final double size;
 
   const PhotoThumbnail({super.key, required this.photo, this.size = 200});
 
   @override
-  State<PhotoThumbnail> createState() => _PhotoThumbnailState();
+  ConsumerState<PhotoThumbnail> createState() => _PhotoThumbnailState();
 }
 
-class _PhotoThumbnailState extends State<PhotoThumbnail> {
+class _PhotoThumbnailState extends ConsumerState<PhotoThumbnail> {
   Uint8List? _bytes;
   File? _file;
   bool _failed = false;
+
+  /// 加载代次：每次发起新加载 +1，异步返回时只在代次仍是最新才提交结果。
+  ///
+  /// 没有它会出现「串图」：列表滚动时 Element 被复用到另一张照片上，
+  /// `didUpdateWidget` 发起新请求；若**旧照片**的请求后返回（缩略图解码
+  /// 耗时差异很大），它会把旧图写进 `_bytes`，用户看到第 30 张的位置显示
+  /// 第 12 张的照片——而且滚动回来还可能再变一次。
+  int _loadToken = 0;
 
   @override
   void initState() {
@@ -179,43 +224,82 @@ class _PhotoThumbnailState extends State<PhotoThumbnail> {
     _load();
   }
 
+  @override
+  void didUpdateWidget(PhotoThumbnail oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // 同一 Element 位置换成另一张照片时必须重置并重载，否则残留上一张的
+    // 字节/文件（串图）。正常情况下调用点已用 key 规避，这里是双保险。
+    if (oldWidget.photo.id != widget.photo.id ||
+        oldWidget.photo.mediaRef != widget.photo.mediaRef ||
+        oldWidget.size != widget.size) {
+      setState(() {
+        _bytes = null;
+        _file = null;
+        _failed = false;
+      });
+      _load();
+    }
+  }
+
   Future<void> _load() async {
+    final int token = ++_loadToken;
     try {
       final MediaRef ref = widget.photo.mediaRef;
       if (ref.isUri) {
         final String cacheKey = 'u:${ref.value}:${widget.size.toInt()}';
         final Uint8List? cached = ThumbnailMemoryCache.get(cacheKey);
         if (cached != null) {
-          if (mounted) setState(() => _bytes = cached);
+          if (mounted && token == _loadToken) {
+            setState(() => _bytes = cached);
+          }
           return;
         }
         final pm.AssetEntity? entity = await pm.AssetEntity.fromId(ref.value);
+        if (!mounted || token != _loadToken) return; // 已换照片 / 已卸载
         if (entity == null) {
-          if (mounted) setState(() => _failed = true);
+          // 权限正常但实体取不到 = 这张照片在系统相册里已经不存在了。
+          _reportMissing();
+          setState(() => _failed = true);
           return;
         }
         final Uint8List? bytes = await entity.thumbnailDataWithSize(
           pm.ThumbnailSize(widget.size.toInt(), widget.size.toInt()),
           quality: 80,
         );
-        if (mounted) {
-          setState(() => _bytes = bytes);
-          if (bytes != null) ThumbnailMemoryCache.put(cacheKey, bytes);
-        }
+        if (!mounted || token != _loadToken) return;
+        setState(() => _bytes = bytes);
+        if (bytes != null) ThumbnailMemoryCache.put(cacheKey, bytes);
         return;
       }
       // path 类型（B5 补齐 / T4.1 降采样）：直接展示本地文件。
       final File? f = await widget.photo.resolveFile();
-      if (mounted) {
-        if (f == null || !await f.exists()) {
-          setState(() => _failed = true);
-        } else {
-          setState(() => _file = f);
-        }
+      if (!mounted || token != _loadToken) return;
+      if (f == null) {
+        _reportMissing();
+        setState(() => _failed = true);
+        return;
+      }
+      // `exists()` 是第二次异步等待：回来之后必须**重新**确认 mounted 与
+      // 代次，否则这段代码会在已销毁的 State 上 setState（红屏
+      // "setState() called after dispose()"）。
+      final bool exists = await f.exists();
+      if (!mounted || token != _loadToken) return;
+      if (!exists) {
+        _reportMissing();
+        setState(() => _failed = true);
+      } else {
+        setState(() => _file = f);
       }
     } catch (_) {
-      if (mounted) setState(() => _failed = true);
+      // 异常（平台通道报错、权限抖动）**不**上报失效：宁可留一张占位图，
+      // 也不要因为一次偶发异常把照片从相册里藏起来。
+      if (mounted && token == _loadToken) setState(() => _failed = true);
     }
+  }
+
+  /// 上报「这张照片的源文件已失效」，让相册页把它过滤掉。
+  void _reportMissing() {
+    ref.read(mediaAvailabilityProvider.notifier).markMissing(widget.photo.id);
   }
 
   @override

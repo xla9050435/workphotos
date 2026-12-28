@@ -36,13 +36,29 @@ class PhotoFilter {
   /// - 未分类：  `categoryId == null &&  onlyUncategorized`
   final bool onlyUncategorized;
 
+  /// 仅看某卷内的照片（v6 多卷宗）。null = 不按卷过滤（全馆/未入藏混合视图）。
+  ///
+  /// 由「馆藏 → 某卷」把 `volumes.id` 传进来；手机端没有卷概念，恒为 null。
+  final int? volumeId;
+
   const PhotoFilter({
     this.categoryId,
     this.status,
     this.date,
     this.weekday,
     this.onlyUncategorized = false,
+    this.volumeId,
   });
+
+  /// 复制并覆盖部分字段（用于"在全局筛选条件上叠加卷过滤"）。
+  PhotoFilter copyWith({int? volumeId}) => PhotoFilter(
+        categoryId: categoryId,
+        status: status,
+        date: date,
+        weekday: weekday,
+        onlyUncategorized: onlyUncategorized,
+        volumeId: volumeId ?? this.volumeId,
+      );
 
   /// 日期的「天」粒度键（忽略时分秒），用于在 [==] / [hashCode] 中比较。
   static int? _dayKey(DateTime? d) =>
@@ -56,7 +72,8 @@ class PhotoFilter {
           status == other.status &&
           _dayKey(date) == _dayKey(other.date) &&
           weekday == other.weekday &&
-          onlyUncategorized == other.onlyUncategorized;
+          onlyUncategorized == other.onlyUncategorized &&
+          volumeId == other.volumeId;
 
   @override
   int get hashCode =>
@@ -64,12 +81,18 @@ class PhotoFilter {
       status.hashCode ^
       _dayKey(date).hashCode ^
       weekday.hashCode ^
-      onlyUncategorized.hashCode;
+      onlyUncategorized.hashCode ^
+      volumeId.hashCode;
 }
 
 /// 照片列表（流式），按 [filter] 过滤。
+///
+/// autoDispose：切换分类/筛选会不断产生新的 family 成员，不释放的话
+/// 每个成员都会常驻一条 drift 查询流订阅。网格页 `ref.watch` 期间保持存活，
+/// 离开后自动回收；其他页面若需取数，必须 `watch` 同一个 filter 实例
+/// （`gridFilterProvider`）而不是临时构造一个新的 `PhotoFilter()`。
 final photoListProvider =
-    StreamProvider.family<List<Photo>, PhotoFilter>((ref, filter) {
+    StreamProvider.autoDispose.family<List<Photo>, PhotoFilter>((ref, filter) {
   final PhotoRepository repo = ref.watch(photoRepositoryProvider);
   return repo.watchByFilter(
     categoryId: filter.categoryId,
@@ -77,6 +100,7 @@ final photoListProvider =
     date: filter.date,
     weekday: filter.weekday,
     onlyUncategorized: filter.onlyUncategorized,
+    volumeId: filter.volumeId,
   );
 });
 
@@ -84,10 +108,22 @@ final photoListProvider =
 final gridFilterProvider =
     StateProvider<PhotoFilter>((ref) => const PhotoFilter());
 
+/// 已导入的媒体引用值集合（导入页用来标注「已导入」与「只看未导入」）。
+///
+/// 直接观察 photos 表而不是 photoListProvider：后者带日期/分类等筛选，
+/// 不能代表「库里全部已导入项」。
+final importedRefsProvider = StreamProvider<Set<String>>((ref) {
+  final AppDatabase db = ref.watch(appDatabaseProvider);
+  return db.photoDao.watchImportedRefValues();
+});
+
 /// 单张照片详情（按 id）。供 [PhotoDetailPage] 使用；标记已用后
 /// 由页面 [ref.invalidate] 触发刷新。
+///
+/// 用 autoDispose：详情页关闭后释放该 id 的缓存，否则浏览过的每张照片
+/// 都会在容器里永久驻留一条记录（按 id 无界增长）。
 final photoDetailProvider =
-    FutureProvider.family<Photo?, int>((ref, int id) {
+    FutureProvider.autoDispose.family<Photo?, int>((ref, int id) {
   final PhotoRepository repo = ref.watch(photoRepositoryProvider);
   return repo.futureById(id);
 });

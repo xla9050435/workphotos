@@ -80,6 +80,8 @@ class AlbumBrowser extends ConsumerStatefulWidget {
   final Map<String, int> albumCounts;
   final pm.AssetPathEntity? currentAlbum;
   final LinkedHashMap<String, List<pm.AssetEntity>> grouped;
+  /// 已导入的媒体引用值（`AssetEntity.id`），用于给格子标「已导入」。
+  final Set<String> importedRefs;
   final bool sortNewToOld;
   final Set<pm.AssetEntity> selected;
   final bool loadingMore;
@@ -101,6 +103,7 @@ class AlbumBrowser extends ConsumerStatefulWidget {
     required this.albumCounts,
     required this.currentAlbum,
     required this.grouped,
+    required this.importedRefs,
     required this.sortNewToOld,
     required this.selected,
     required this.loadingMore,
@@ -132,20 +135,40 @@ class _AlbumBrowserState extends ConsumerState<AlbumBrowser>
   // 以判定指针是否进入上/下边缘触发区。
   final GlobalKey _scrollViewKey = GlobalKey();
 
-  // —— 拖动连选共享状态机（T2.2，R4 纵列连选）——
-  // 与相册页 photo_grid_page 共用同一套语义（GridDragSelectController）。
+  // —— 拖动连选共享状态机（T2.2）——
+  // 与相册页 photo_grid_page 共用同一套语义（GridDragSelectController）：
+  // 逐格双向 toggle，经过的格子按自身状态选中/取消（拖回去即取消）。
   late final GridDragSelectController<pm.AssetEntity> _dragSelect =
       GridDragSelectController<pm.AssetEntity>(
     hasSelection: () => widget.selected.isNotEmpty,
     hitTest: _hitAsset,
-    rowMembersOf: _rowMembersOf,
     isSelected: (pm.AssetEntity asset) => widget.selected.contains(asset),
-    onAdd: widget.onSelectAsset,
+    onAdd: (pm.AssetEntity asset) {
+      if (widget.importedRefs.contains(asset.id)) return;
+      widget.onSelectAsset(asset);
+    },
     onRemove: widget.onRemoveAsset,
     scrollController: _scrollController,
     viewportKey: _scrollViewKey,
     onStateChanged: () {
       if (mounted) setState(() {}); // physics 随连选状态刷新
+    },
+    // 整行连选（**仅纵向生效**）：手指换行时把该行整行选中；横向恒为逐格。
+    // 见 GridDragSelectController._hitAt：按 left 同列展开会把整列几十行
+    // 全部选中，而那些格子并不在手指所在行。
+    rowHits: (GridHit<pm.AssetEntity> hit) {
+      final double rowTop = hit.rect.top;
+      final List<GridHit<pm.AssetEntity>> row = <GridHit<pm.AssetEntity>>[];
+      for (final MapEntry<String, Rect> e in _hitRects.entries) {
+        if ((e.value.top - rowTop).abs() >=
+            GridDragSelectController.rowEpsilon) {
+          continue; // 不在同一行
+        }
+        final pm.AssetEntity? asset = _assetById[e.key];
+        if (asset == null) continue; // 条目已被数据刷新移除
+        row.add(GridHit<pm.AssetEntity>(item: asset, rect: e.value));
+      }
+      return row;
     },
   );
 
@@ -229,48 +252,44 @@ class _AlbumBrowserState extends ConsumerState<AlbumBrowser>
 
   /// 命中测试：返回指针下的资产（含其屏幕矩形，供纵列连选通道判定）。
   GridHit<pm.AssetEntity>? _hitAsset(Offset global) {
-    for (final MapEntry<String, GlobalKey> entry in _itemKeys.entries) {
-      final RenderBox? box =
-          entry.value.currentContext?.findRenderObject() as RenderBox?;
-      if (box == null) continue;
-      final Rect rect = box.localToGlobal(Offset.zero) & box.size;
-      if (rect.contains(global)) {
+    // 裁剪到滚动视口：视口外（cacheExtent 里）仍有已布局的瓦片，矩形可能
+    // 跨过边界被这个点命中 → 选中一张看不见的图（与相册页同一处修复）。
+    final RenderBox? viewport =
+        _scrollViewKey.currentContext?.findRenderObject() as RenderBox?;
+    if (viewport != null) {
+      final Rect vp = viewport.localToGlobal(Offset.zero) & viewport.size;
+      if (!vp.contains(global)) return null;
+    }
+    if (_hitRectsDirty) {
+      final Map<String, Rect> next = <String, Rect>{};
+      for (final MapEntry<String, GlobalKey> entry in _itemKeys.entries) {
+        final RenderBox? box =
+            entry.value.currentContext?.findRenderObject() as RenderBox?;
+        if (box == null) continue;
+        next[entry.key] = box.localToGlobal(Offset.zero) & box.size;
+      }
+      _hitRects = next;
+      _hitRectsDirty = false;
+    }
+    for (final MapEntry<String, Rect> entry in _hitRects.entries) {
+      if (entry.value.contains(global)) {
         final pm.AssetEntity? asset = _assetById[entry.key];
         if (asset == null) continue;
-        return GridHit<pm.AssetEntity>(item: asset, rect: rect);
+        return GridHit<pm.AssetEntity>(item: asset, rect: entry.value);
       }
     }
     return null;
   }
 
-  /// 返回与 [asset] 同一行的全部资产（含自身），用于纵向整行连选。
+  /// 命中矩形缓存（asset id → 屏幕矩形）。
   ///
-  /// 为什么按 rect.top 判同行：网格列数可变（捏合缩放走连续列数 R10），按
-  /// index 换算「整行」在非整数列数、或存在分组头部时会算错；直接用每个格子
-  /// 渲染后的屏幕矩形 top 判定同行，与具体布局解耦、更稳。
-  ///
-  /// 只统计当前已布局（能取到 RenderBox）的格子：滚出屏幕的取不到 rect，跳过
-  /// 即可、不抛异常；若自身格子都取不到（异常态），返回自身单元素，退回单格。
-  List<pm.AssetEntity> _rowMembersOf(pm.AssetEntity asset) {
-    final RenderBox? selfBox =
-        _itemKeys[asset.id]?.currentContext?.findRenderObject() as RenderBox?;
-    if (selfBox == null) return <pm.AssetEntity>[asset];
-    final double top = selfBox.localToGlobal(Offset.zero).dy;
-    final List<(double, pm.AssetEntity)> row = <(double, pm.AssetEntity)>[];
-    for (final MapEntry<String, GlobalKey> e in _itemKeys.entries) {
-      final RenderBox? box =
-          e.value.currentContext?.findRenderObject() as RenderBox?;
-      if (box == null) continue;
-      final Offset off = box.localToGlobal(Offset.zero);
-      if ((off.dy - top).abs() < 1.0) {
-        final pm.AssetEntity? a = _assetById[e.key];
-        if (a != null) row.add((off.dx, a));
-      }
-    }
-    if (row.isEmpty) return <pm.AssetEntity>[asset];
-    row.sort((a, b) => a.$1.compareTo(b.$1));
-    return row.map((e) => e.$2).toList();
-  }
+  /// 一次拖动里插值采样会命中十几次，每次都遍历可见瓦片并 `localToGlobal`
+  /// 代价很高；矩形只在滚动/重新布局时变化，因此缓存，滚动与按下时失效。
+  Map<String, Rect> _hitRects = const <String, Rect>{};
+  bool _hitRectsDirty = true;
+
+  /// 上一次用于构建的 grouped 实例（判断数据源是否真的变了）。
+  LinkedHashMap<String, List<pm.AssetEntity>>? _groupedRef;
 
   @override
   void initState() {
@@ -279,6 +298,13 @@ class _AlbumBrowserState extends ConsumerState<AlbumBrowser>
     _settleAnim.addListener(_onSettleTick);
     _settleAnim.addStatusListener(_onSettleStatus);
     _scrollController.addListener(_onScroll);
+    _scrollController.addListener(_invalidateHitCache);
+  }
+
+  /// 滚动后所有瓦片的屏幕矩形都变了：命中缓存作废。
+  void _invalidateHitCache() {
+    if (_hitRectsDirty) return;
+    _hitRectsDirty = true;
   }
 
   void _onScroll() {
@@ -302,6 +328,22 @@ class _AlbumBrowserState extends ConsumerState<AlbumBrowser>
   @override
   Widget build(BuildContext context) {
     final AppSettings settings = ref.watch(settingsProvider);
+    // 数据源变化（切换相册 / 翻页 / 改筛选）才作废命中缓存并裁剪 key 表。
+    //
+    // 不能每次 build 都作废：父页每次 setState（哪怕只是切换一个选中项）
+    // 都会重建本组件，那样缓存等于没有。grouped 在父页里已按数据源缓存
+    // 实例，选中变化时是同一个对象。
+    if (!identical(_groupedRef, widget.grouped)) {
+      _groupedRef = widget.grouped;
+      _hitRectsDirty = true;
+      final Set<String> liveIds = <String>{
+        for (final List<pm.AssetEntity> list in widget.grouped.values)
+          for (final pm.AssetEntity a in list) a.id,
+      };
+      _itemKeys.removeWhere(
+        (String id, GlobalKey k) => !liveIds.contains(id),
+      );
+    }
     // 设置异步加载完成 / 设置页重置后回读列数：
     // 仅在静止（非捏合、非收敛动画中）时覆盖，避免与手势/动画互抢（R3）。
     if (!_pinchTracker.pinching &&
@@ -309,6 +351,7 @@ class _AlbumBrowserState extends ConsumerState<AlbumBrowser>
         _pinchTracker.columns != settings.gridColumns) {
       _pinchTracker.applyColumns(settings.gridColumns);
       _displayColumnsF = settings.gridColumns.toDouble();
+      _hitRectsDirty = true; // 列数变了：矩形全变
     }
     return Column(
       children: <Widget>[
@@ -376,25 +419,27 @@ class _AlbumBrowserState extends ConsumerState<AlbumBrowser>
             // 双指 → 捏合调节列数（终止连选、禁滚）。
             behavior: HitTestBehavior.translucent,
             onPointerDown: (PointerDownEvent e) {
+              // 新手势开始：布局/可见项可能刚变过，命中矩形缓存作废。
+              _hitRectsDirty = true;
               _pinchTracker.handleDown(e.pointer, e.position);
               if (_pinchTracker.pinching) {
-                _dragSelect.end(); // 进入捏合：终止连选
+                _dragSelect.cancel(); // 进入捏合：终止连选
                 return;
               }
-              _dragSelect.onPointerDown(e.position);
+              _dragSelect.onPointerDown(e.pointer, e.position);
             },
             onPointerMove: (PointerMoveEvent e) {
               _pinchTracker.handleMove(e.pointer, e.position);
               if (_pinchTracker.pinching) return;
-              _dragSelect.onPointerMove(e.position);
+              _dragSelect.onPointerMove(e.pointer, e.position);
             },
             onPointerUp: (PointerUpEvent e) {
               _pinchTracker.handleUp(e.pointer);
-              _dragSelect.end();
+              _dragSelect.end(e.pointer);
             },
             onPointerCancel: (PointerCancelEvent e) {
               _pinchTracker.handleUp(e.pointer);
-              _dragSelect.end();
+              _dragSelect.end(e.pointer);
             },
             child: widget.grouped.isEmpty
                 ? const Center(
@@ -476,8 +521,12 @@ class _AlbumBrowserState extends ConsumerState<AlbumBrowser>
                                     padding: const EdgeInsets.symmetric(
                                         horizontal: 12),
                                   ),
-                                  onPressed: () =>
-                                      widget.onSelectGroup(entry.value),
+                                  onPressed: () => widget.onSelectGroup(
+                                    entry.value
+                                        .where((pm.AssetEntity a) =>
+                                            !widget.importedRefs.contains(a.id))
+                                        .toList(),
+                                  ),
                                   child: const Text('全选'),
                                 ),
                               ),
@@ -499,6 +548,8 @@ class _AlbumBrowserState extends ConsumerState<AlbumBrowser>
                               final pm.AssetEntity asset = entry.value[index];
                               final bool isSel =
                                   widget.selected.contains(asset);
+                              final bool isImported =
+                                  widget.importedRefs.contains(asset.id);
                               // 记录格子 key 与资产映射，供滑动连选命中测试。
                               _assetById[asset.id] = asset;
                               return Stack(
@@ -506,12 +557,29 @@ class _AlbumBrowserState extends ConsumerState<AlbumBrowser>
                                     asset.id, () => GlobalKey()),
                                 fit: StackFit.expand,
                                 children: <Widget>[
-                                  // 点击整张图 → 全屏查看；长按 → 进入多选。
+                                  // 点击：非多选态 → 全屏查看；多选态 → 切换选中。
+                                  // 与相册页、Google 相册一致：一旦进入多选，点一下
+                                  // 就是加减选，而不是又弹出一个大图页。原来这里
+                                  // 无论什么状态都打开大图，用户想取消一个误选只能
+                                  // 去点右上角 18px 的小勾。
+                                  // 长按只「加入」不「切换」：多选态下长按一张已选
+                                  // 中的图是要接着拖拽连选，toggle 会把起点取消掉
+                                  // （取消最后一张还会直接退出多选），拖拽随即中断。
                                   GestureDetector(
-                                    onTap: () =>
-                                        widget.onViewAsset(entry.value, index),
-                                    onLongPress: () =>
-                                        widget.onToggleAsset(asset),
+                                    onTap: () {
+                                      if (isImported) {
+                                        widget.onViewAsset(entry.value, index);
+                                      } else if (widget.selected.isNotEmpty) {
+                                        widget.onToggleAsset(asset);
+                                      } else {
+                                        widget.onViewAsset(entry.value, index);
+                                      }
+                                    },
+                                    onLongPress: () {
+                                      if (!isImported) {
+                                        widget.onSelectAsset(asset);
+                                      }
+                                    },
                                     child: Stack(
                                       fit: StackFit.expand,
                                       children: <Widget>[
@@ -534,11 +602,42 @@ class _AlbumBrowserState extends ConsumerState<AlbumBrowser>
                                       ],
                                     ),
                                   ),
+                                  // 左下角「已导入」标记：解释为什么系统相册
+                                  // 与软件相册数量不同，也避免重复勾选再被去重跳过。
+                                  if (isImported)
+                                    Positioned(
+                                      left: 3,
+                                      bottom: 3,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 4, vertical: 1),
+                                        decoration: BoxDecoration(
+                                          color: Theme.of(context)
+                                              .colorScheme
+                                              .surface
+                                              .withValues(alpha: 0.88),
+                                          borderRadius:
+                                              BorderRadius.circular(3),
+                                        ),
+                                        child: Text(
+                                          '已导入',
+                                          style: TextStyle(
+                                            fontSize: 9,
+                                            color: Theme.of(context)
+                                                .colorScheme
+                                                .onSurfaceVariant,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
                                   // 右上角按钮 → 切换选中（与全屏查看互不干扰）。
+                                  // 已导入的项不再提供勾选入口（点按格子仍可看大图）。
                                   Positioned(
                                     top: 4,
                                     right: 4,
-                                    child: GestureDetector(
+                                    child: isImported
+                                        ? const SizedBox.shrink()
+                                        : GestureDetector(
                                       onTap: () =>
                                           widget.onToggleAsset(asset),
                                       child: Container(
